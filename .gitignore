@@ -1,0 +1,8 @@
+# 编译产物
+/basalt-hud
+
+# deb 打包中间目录
+build/
+*.deb
+*.buildinfo
+*.changes

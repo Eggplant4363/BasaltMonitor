@@ -1,0 +1,61 @@
+.TH BASALT-HUD 1 "2026-12-12" "basalt-hud 1.0.0" "User Commands"
+.SH NAME
+basalt-hud \- Basalt 的 prefill / decode 吞吐悬浮小组件
+.SH SYNOPSIS
+.B basalt-hud
+[\fB\-\-version\fR] [\fB\-\-reset\fR] [\fB\-\-help\fR]
+.SH DESCRIPTION
+.B basalt-hud
+在桌面右上角显示一张置顶的小卡片，每秒读取一次 Basalt 服务
+（默认 \fIhttp://127.0.0.1:8080\fR）的 \fI/metrics\fR JSON 快照，显示：
+.PP
+.RS 4
+.TP
+.B PP
+prefill 吞吐（tok/s）。正在读提示词时取实时值，否则取最近一次真正读了
+至少 512 个新 token 的请求的读取速率。
+.TP
+.B TG
+decode 吞吐（tok/s）。正在生成时取实时值，否则取最近一次已完成请求的速率。
+.RE
+.PP
+卡片顶部显示引擎状态（空闲 / 读提示词 / 生成中 / 离线）、模型名、GPU 占用与
+温度。底部是每秒更新的时钟和 \fI上次请求\fR 标记，用来区分实时值与历史值。
+.SH OPTIONS
+.TP
+.B \-\-reset
+删除保存的窗口位置与置顶状态后退出。
+.TP
+.B \-\-version
+打印版本号。
+.TP
+.B \-\-help
+打印用法。
+.SH INTERACTION
+.TP
+.B 左键拖动
+移动窗口，松手 0.4 秒后写入配置。
+.TP
+.B 图钉按钮（右上角）
+切换置顶。蓝色为开启。
+.TP
+.B 右键
+菜单：置顶 / 重置位置 / 退出。
+.TP
+.B Esc
+退出。
+.SH FILES
+.TP
+.I ~/.config/basalt-hud.json
+窗口位置与置顶状态。
+.TP
+.I /etc/xdg/autostart/basalt-hud.desktop
+登录时自启。
+.SH ENVIRONMENT
+.TP
+.B DISPLAY
+X11 显示。程序使用 GTK3，需要合成器才能显示圆角与半透明。
+.SH AUTHOR
+orris <orris@localhost>
+.SH LICENSE
+MIT
