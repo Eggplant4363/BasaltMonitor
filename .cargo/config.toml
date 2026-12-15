@@ -1,0 +1,2 @@
+[target.x86_64-pc-windows-gnu]
+linker = "D:/Document/ToolChain/mingw64/bin/gcc.exe"

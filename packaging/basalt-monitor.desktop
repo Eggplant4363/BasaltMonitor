@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Basalt Monitor
+Comment=Basalt prefill/decode throughput HUD
+Exec=basalt-monitor
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;Monitor;
+X-GNOME-Autostart-enabled=true

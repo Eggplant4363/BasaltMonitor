@@ -1,0 +1,2659 @@
+// basalt-monitor — Basalt prefill / decode throughput HUD
+//
+// Cross-platform (Windows / Linux / macOS) rewrite of basalt-hud.
+// Polls the Basalt /metrics endpoint once per second and draws a small
+// always-on-top card showing PP (prompt processing) and TG (token generation)
+// rates, engine state, model name, and GPU utilisation / temperature.
+//
+// The card is configurable at runtime: server host/port, UI font size and a
+// dark / light skin. Settings live in the config file next to the window
+// position. Right-click the card for the menu (including 设置).
+//
+// Dependencies: none at runtime beyond the OS display server.
+// License: MIT.
+
+#![windows_subsystem = "windows"]
+
+use eframe::egui;
+use eframe::egui::{Align2, Color32, Pos2, Rect, Stroke, TextStyle, Vec2};
+use eframe::egui::viewport::{ViewportCommand, ViewportBuilder, WindowLevel};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const VERSION: &str = "2.1.3";
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_READ: i64 = 512;
+
+const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_PORT: u16 = 8080;
+
+/// Reference font size. The configured font size is scaled relative to this,
+/// and the whole card layout scales with it so text always fits.
+const BASE_FONT: f32 = 14.0;
+const CARD_W: f32 = 264.0;
+/// Card layout, in egui points at font scale 1. The card is a fixed-width
+/// column; its height is derived from the parts so the bottom never leaves
+/// dead space when there is no footer line to show.
+const CARD_TOP: f32 = 10.0;
+const CARD_HEADER_H: f32 = 24.0;
+const CARD_ROW_GAP: f32 = 4.0;
+const CARD_ROW_H: f32 = 26.0;
+const CARD_FOOTER_H: f32 = 14.0;
+const CARD_BOTTOM: f32 = 8.0;
+const CARD_H: f32 = CARD_TOP
+    + CARD_HEADER_H
+    + CARD_ROW_GAP
+    + 2.0 * CARD_ROW_H
+    + CARD_FOOTER_H
+    + CARD_BOTTOM;
+const CARD_H_BASE: f32 = CARD_H - CARD_FOOTER_H;
+/// Card / small control corner radius (scale-table value 8).
+const CORNER_R: f32 = 8.0;
+/// Menu corner radius (scale-table value 12).
+const MENU_R: f32 = 12.0;
+/// Text fields and grouped setting rows (scale-table value 8).
+const CONTROL_R: f32 = 8.0;
+/// Pill radius for controls (scale-table value 999): egui clamps it to half
+/// of the widget, giving the rounded caps of modern flat UI.
+const PILL_R: f32 = 999.0;
+/// Width of the unified panel: quick actions and settings share one surface.
+const PANEL_W: f32 = 320.0;
+const SETTINGS_ROW_H: f32 = 44.0;
+const SETTINGS_LABEL_W: f32 = 68.0;
+/// One row of the unified panel's quick actions. Same metric on every panel
+/// surface so rows never drift apart.
+const MENU_ROW_H: f32 = 34.0;
+
+/// Spacing scale (pt at k=1). Every gap in the settings panel and the menu
+/// comes from this table so all surfaces share one rhythm: 4 / 8 / 12 / 16.
+const SPACE_XS: f32 = 4.0;
+const SPACE_S: f32 = 8.0;
+const SPACE_M: f32 = 12.0;
+const SPACE_L: f32 = 16.0;
+
+// ------------------------------------------------------------------ Native window control (Windows)
+
+/// Direct Win32 control of the HUD window: reliable dragging and
+/// positioning independent of egui's coordinate system.
+#[cfg(windows)]
+mod native {
+    use std::ffi::c_void;
+
+    pub type Hwnd = *mut c_void;
+    pub type Hrgn = *mut c_void;
+
+    extern "system" {
+        pub fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
+        pub fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        pub fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        pub fn GetCursorPos(point: *mut Point) -> i32;
+    }
+
+    #[repr(C)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+
+    /// Find one of our windows by its exact title.
+    pub fn find_window(title: &str) -> Option<Hwnd> {
+        let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h = FindWindowW(std::ptr::null(), title.as_ptr());
+            if h.is_null() {
+                None
+            } else {
+                Some(h)
+            }
+        }
+    }
+
+    /// Find the HUD window by its title. The title is unique to us.
+    pub fn find_hud() -> Option<Hwnd> {
+        find_window("Basalt Monitor")
+    }
+
+    /// Window origin in physical pixels.
+    pub fn window_pos_px(hwnd: Hwnd) -> Option<(i32, i32)> {
+        let mut r = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                Some((r.left, r.top))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Move the window, keeping its size.
+    pub fn set_window_pos(hwnd: Hwnd, x: i32, y: i32) {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Cursor position in physical screen pixels (virtual-screen space).
+    pub fn cursor_pos_px() -> Option<(i32, i32)> {
+        let mut p = Point { x: 0, y: 0 };
+        unsafe {
+            if GetCursorPos(&mut p) != 0 {
+                Some((p.x, p.y))
+            } else {
+                None
+            }
+        }
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRoundRectRgn(
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            ellipse_width: i32,
+            ellipse_height: i32,
+        ) -> Hrgn;
+        fn CombineRgn(dest: Hrgn, src1: Hrgn, src2: Hrgn, mode: i32) -> i32;
+        fn DeleteObject(h: Hrgn) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowRgn(hwnd: Hwnd, hrgn: Hrgn, redraw: i32) -> i32;
+    }
+
+    const RGN_OR: i32 = 2;
+
+    /// Clip the window silhouette to the union of rounded rectangles, in
+    /// physical pixels (window-relative). The egui frame rounding alone
+    /// cannot show: the window's clear colour sits behind the corners and
+    /// matches the card almost exactly, so the silhouette stays square.
+    /// Clipping the region lets the desktop show through the corners
+    /// instead. One part reproduces the plain card silhouette; extra parts
+    /// extend the shaped area while a popup is open, so its corners are
+    /// clipped too and clicks outside the surfaces still miss the window.
+    pub fn round_window_multi(hwnd: Hwnd, parts: &[(i32, i32, i32, i32, i32)]) {
+        unsafe {
+            let mut union: Hrgn = std::ptr::null_mut();
+            for &(x, y, w, h, r) in parts {
+                let part = CreateRoundRectRgn(x, y, x + w, y + h, r, r);
+                if part.is_null() {
+                    continue;
+                }
+                if union.is_null() {
+                    union = part;
+                } else {
+                    CombineRgn(union, union, part, RGN_OR);
+                    DeleteObject(part);
+                }
+            }
+            if !union.is_null() {
+                // SetWindowRgn takes ownership of the region.
+                SetWindowRgn(hwnd, union, 1);
+            }
+        }
+    }
+
+    /// Local wall-clock time as `YYYY-MM-DD HH:MM:SS` via Win32 `GetLocalTime`.
+    pub fn local_stamp() -> String {
+        #[repr(C)]
+        struct SystemTimeW {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            seconds: u16,
+            milliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeW) -> i32;
+        }
+        let mut st = SystemTimeW {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            seconds: 0,
+            milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            st.year, st.month, st.day, st.hour, st.minute, st.seconds
+        )
+    }
+}
+
+// ------------------------------------------------------------------ Logging
+
+/// Local wall-clock stamp `YYYY-MM-DD HH:MM:SS` for log lines. Rust's std
+/// has no timezone support, so ask the OS: Win32 `GetLocalTime` on Windows,
+/// libc `localtime_r` elsewhere.
+fn now_stamp() -> String {
+    #[cfg(windows)]
+    {
+        native::local_stamp()
+    }
+    #[cfg(unix)]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&secs, &mut tm) };
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
+/// Tiny append-only file logger: every line is
+/// `<local timestamp> <LEVEL> <message>`, in
+/// `<config dir>/basalt-monitor/basalt-monitor.log`, rotated once past
+/// 1 MiB. A decorations-less window leaves no other trace when it hangs or
+/// panics, so startup, config writes, poll failures and exit all land here.
+mod log {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    const ROTATE_BYTES: u64 = 1024 * 1024;
+
+    fn path() -> Option<std::path::PathBuf> {
+        dirs::config_dir().map(|d| d.join("basalt-monitor").join("basalt-monitor.log"))
+    }
+
+    fn write(level: &str, msg: &str) {
+        let Some(p) = path() else { return };
+        let mut guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = guard.take();
+        if file.is_none() {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(md) = std::fs::metadata(&p) {
+                if md.len() > ROTATE_BYTES {
+                    let _ = std::fs::rename(&p, p.with_extension("log.old"));
+                }
+            }
+            file = std::fs::OpenOptions::new().create(true).append(true).open(&p).ok();
+        }
+        if let Some(f) = file.as_mut() {
+            let _ = writeln!(f, "{} {} {}", crate::now_stamp(), level, msg);
+            let _ = f.flush();
+        }
+        *guard = file;
+    }
+
+    pub fn info(msg: &str) {
+        write("INFO", msg);
+    }
+    pub fn warn(msg: &str) {
+        write("WARN", msg);
+    }
+    pub fn error(msg: &str) {
+        write("ERROR", msg);
+    }
+}
+
+// ------------------------------------------------------------------ State
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Offline = 0,
+    Idle,
+    Reading,
+    Generating,
+    Loading,
+}
+
+#[derive(Clone)]
+struct Summary {
+    state: State,
+    pp: f64,
+    tg: f64,
+    pp_live: bool,
+    tg_live: bool,
+    model: String,
+    gpu: String,
+    phase: String,
+    /// When the poller last stored a value; the UI watchdog uses this to
+    /// notice a dead or stuck poller thread.
+    updated_at: std::time::Instant,
+}
+
+impl Default for Summary {
+    fn default() -> Self {
+        Self {
+            state: State::Offline,
+            pp: 0.0,
+            tg: 0.0,
+            pp_live: false,
+            tg_live: false,
+            model: String::new(),
+            gpu: String::new(),
+            phase: String::new(),
+            updated_at: std::time::Instant::now(),
+        }
+    }
+}
+
+/// Server target shared with the poller thread.
+#[derive(Clone)]
+struct ServerCfg {
+    host: String,
+    port: u16,
+}
+
+// ------------------------------------------------------------------ JSON
+
+#[derive(Deserialize)]
+struct Metrics {
+    live: Option<Live>,
+    engine: Option<Engine>,
+    requests: Option<Vec<Request>>,
+    hardware: Option<Hardware>,
+}
+
+#[derive(Deserialize)]
+struct Live {
+    state: Option<String>,
+    model: Option<String>,
+    #[allow(dead_code)]
+    queued: Option<i64>,
+    phase: Option<String>,
+    prefill_tok_s_mean: Option<f64>,
+    tok_s: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct Engine {
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Request {
+    prompt_tokens: Option<i64>,
+    reused: Option<i64>,
+    prompt_ms: Option<f64>,
+    decode_tok_s: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct Hardware {
+    gpus: Option<Vec<Gpu>>,
+}
+
+#[derive(Deserialize)]
+struct Gpu {
+    util: Option<i64>,
+    temp: Option<i64>,
+}
+
+// ------------------------------------------------------------------ Poller
+
+fn fetch_metrics(cfg: &ServerCfg) -> Result<Metrics, String> {
+    let url = format!("http://{}:{}/metrics", cfg.host, cfg.port);
+    let body = ureq::get(&url)
+        .timeout(Duration::from_secs(3))
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+fn summarize(m: &Metrics) -> Summary {
+    let mut s = Summary::default();
+
+    let state_str = m
+        .live
+        .as_ref()
+        .and_then(|l| l.state.as_deref())
+        .unwrap_or("idle");
+    s.state = match state_str {
+        "reading" => State::Reading,
+        "generating" => State::Generating,
+        "loading" => State::Loading,
+        _ => State::Idle,
+    };
+
+    s.model = m
+        .engine
+        .as_ref()
+        .and_then(|e| e.model.as_deref())
+        .or_else(|| m.live.as_ref().and_then(|l| l.model.as_deref()))
+        .unwrap_or("")
+        .to_string();
+
+    s.phase = m
+        .live
+        .as_ref()
+        .and_then(|l| l.phase.as_deref())
+        .unwrap_or("")
+        .to_string();
+
+    if let Some(live) = &m.live {
+        if s.state == State::Reading {
+            if let Some(v) = live.prefill_tok_s_mean {
+                if v > 0.0 {
+                    s.pp = v;
+                    s.pp_live = true;
+                }
+            }
+        }
+        if s.state == State::Generating {
+            if let Some(v) = live.tok_s {
+                if v >= 0.0 {
+                    s.tg = v;
+                    s.tg_live = true;
+                }
+            }
+        }
+    }
+
+    if !s.pp_live {
+        if let Some(reqs) = &m.requests {
+            for r in reqs {
+                let prompt = r.prompt_tokens.unwrap_or(0);
+                let reused = r.reused.unwrap_or(0);
+                let readn = prompt - reused;
+                if let Some(ms) = r.prompt_ms {
+                    if ms > 0.0 && readn >= MIN_READ {
+                        s.pp = readn as f64 / (ms / 1000.0);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !s.tg_live {
+        if let Some(reqs) = &m.requests {
+            for r in reqs {
+                if let Some(v) = r.decode_tok_s {
+                    s.tg = v;
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(hw) = &m.hardware {
+        if let Some(gpus) = &hw.gpus {
+            if let Some(g0) = gpus.first() {
+                match (g0.util, g0.temp) {
+                    (Some(u), Some(t)) => s.gpu = format!("{}% · {}°C", u, t),
+                    (Some(u), None) => s.gpu = format!("{}%", u),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    s
+}
+
+// ------------------------------------------------------------------ Config
+
+/// Everything we persist between runs: window position, pin state, server
+/// target, font size and skin. `#[serde(default)]` keeps older config files
+/// (which only had x/y/pinned) loadable.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+struct Config {
+    x: f32,
+    y: f32,
+    pinned: bool,
+    host: String,
+    port: u16,
+    font_size: f32,
+    light: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            x: -1.0,
+            y: 60.0,
+            pinned: true,
+            host: DEFAULT_HOST.to_string(),
+            port: DEFAULT_PORT,
+            font_size: BASE_FONT,
+            light: false,
+        }
+    }
+}
+
+fn state_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("basalt-monitor.json"))
+}
+
+fn load_config() -> Config {
+    match state_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        Some(text) => match parse_config(&text) {
+            Some(cfg) => cfg,
+            None => {
+                log::warn("config file unparsable; falling back to defaults");
+                Config::default()
+            }
+        },
+        None => {
+            log::warn("no config file yet; using defaults");
+            Config::default()
+        }
+    }
+}
+
+/// Pure parse step, split out so tests can feed it text without touching
+/// the real config directory.
+fn parse_config(text: &str) -> Option<Config> {
+    serde_json::from_str::<Config>(text).ok()
+}
+
+fn save_config(cfg: &Config) {
+    if let Some(p) = state_path() {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(s) = serde_json::to_string(cfg) {
+            // Atomic replace: a kill or crash mid-write can no longer leave a
+            // truncated config behind (the next start would fall back to
+            // defaults and lose the user's settings).
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, p);
+            }
+            let pos = if cfg.x >= 0.0 {
+                format!("{:.0},{:.0}", cfg.x, cfg.y)
+            } else {
+                "-,-".to_string()
+            };
+            log::info(&format!(
+                "config saved font={:.1} pinned={} light={} {}:{} {}",
+                cfg.font_size, cfg.pinned, cfg.light, cfg.host, cfg.port, pos
+            ));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Draw helpers
+
+fn state_text(st: State) -> &'static str {
+    match st {
+        State::Reading => "读提示词",
+        State::Generating => "生成中",
+        State::Loading => "加载中",
+        State::Offline => "离线",
+        State::Idle => "空闲",
+    }
+}
+
+/// Colour palette for one skin. Each skin supplies surfaces (window, raised
+/// rows, fields, tracks), text levels and semantic accents, so every view is
+/// painted from the same tokens instead of egui's stock gray-blue.
+#[derive(Clone, Copy)]
+struct Palette {
+    card_bg: Color32,
+    card_border: Color32,
+    /// Raised group surface inside the settings dialog.
+    surface: Color32,
+    /// Hover / pressed wash for flat controls.
+    surface_hi: Color32,
+    field_bg: Color32,
+    field_border: Color32,
+    hairline: Color32,
+    track: Color32,
+    text: Color32,
+    muted: Color32,
+    subtle: Color32,
+    accent: Color32,
+    accent_hover: Color32,
+    on_accent: Color32,
+    read: Color32,
+    gen: Color32,
+    off: Color32,
+    rate_idle: Color32,
+    idle_dot: Color32,
+    menu_bg: Color32,
+    menu_border: Color32,
+}
+
+fn palette(light: bool) -> Palette {
+    if light {
+        Palette {
+            card_bg: Color32::from_rgb(255, 255, 255),
+            card_border: Color32::from_rgb(229, 231, 235),
+            surface: Color32::from_rgb(244, 246, 249),
+            surface_hi: Color32::from_rgb(235, 239, 244),
+            field_bg: Color32::from_rgb(255, 255, 255),
+            field_border: Color32::from_rgb(214, 219, 226),
+            hairline: Color32::from_rgb(235, 238, 243),
+            track: Color32::from_rgb(226, 232, 240),
+            text: Color32::from_rgb(24, 28, 34),
+            muted: Color32::from_rgb(95, 104, 116),
+            subtle: Color32::from_rgb(142, 150, 162),
+            accent: Color32::from_rgb(37, 99, 235),
+            accent_hover: Color32::from_rgb(29, 78, 216),
+            on_accent: Color32::from_rgb(255, 255, 255),
+            read: Color32::from_rgb(37, 99, 235),
+            gen: Color32::from_rgb(22, 163, 74),
+            off: Color32::from_rgb(220, 38, 38),
+            rate_idle: Color32::from_rgb(148, 156, 168),
+            idle_dot: Color32::from_rgb(190, 196, 205),
+            menu_bg: Color32::from_rgb(255, 255, 255),
+            menu_border: Color32::from_rgb(224, 228, 235),
+        }
+    } else {
+        Palette {
+            card_bg: Color32::from_rgb(15, 18, 22),
+            card_border: Color32::from_rgb(33, 38, 46),
+            surface: Color32::from_rgb(24, 28, 34),
+            surface_hi: Color32::from_rgb(34, 40, 48),
+            field_bg: Color32::from_rgb(13, 16, 20),
+            field_border: Color32::from_rgb(47, 55, 66),
+            hairline: Color32::from_rgb(33, 39, 47),
+            track: Color32::from_rgb(43, 51, 62),
+            text: Color32::from_rgb(230, 234, 240),
+            muted: Color32::from_rgb(154, 164, 178),
+            subtle: Color32::from_rgb(108, 118, 132),
+            accent: Color32::from_rgb(96, 165, 250),
+            accent_hover: Color32::from_rgb(125, 183, 255),
+            on_accent: Color32::from_rgb(8, 15, 28),
+            read: Color32::from_rgb(96, 165, 250),
+            gen: Color32::from_rgb(63, 185, 80),
+            off: Color32::from_rgb(248, 113, 113),
+            rate_idle: Color32::from_rgb(100, 110, 124),
+            idle_dot: Color32::from_rgb(75, 85, 99),
+            menu_bg: Color32::from_rgb(26, 31, 38),
+            menu_border: Color32::from_rgb(48, 56, 68),
+        }
+    }
+}
+
+fn state_color(st: State, p: &Palette) -> Color32 {
+    match st {
+        State::Offline => p.off,
+        State::Generating => p.gen,
+        State::Reading => p.read,
+        State::Loading => p.accent,
+        State::Idle => p.idle_dot,
+    }
+}
+
+/// Build egui visuals from the palette. The app paints its own controls, so
+/// these visuals mainly drive the text fields (background, border, selection,
+/// caret) and any future stock widget, keeping them in the same design
+/// language as the card.
+fn palette_visuals(p: &Palette, k: f32, light: bool) -> egui::Visuals {
+    let mut v = if light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    v.panel_fill = p.card_bg;
+    v.window_fill = p.menu_bg;
+    v.extreme_bg_color = p.field_bg;
+    v.faint_bg_color = p.surface;
+    v.code_bg_color = p.surface;
+    v.override_text_color = Some(p.text);
+    v.hyperlink_color = p.accent;
+    v.window_stroke = Stroke::new(1.0_f32, p.menu_border);
+    v.window_rounding = (MENU_R * k).into();
+    v.selection.bg_fill = p.accent;
+    v.selection.stroke = Stroke::new(1.0_f32, p.on_accent);
+    v.text_cursor.stroke = Stroke::new(2.0_f32, p.accent);
+    let r: egui::Rounding = (CONTROL_R * k).into();
+    for (vis, fill, fg, border) in [
+        (&mut v.widgets.noninteractive, p.surface, p.text, Stroke::NONE),
+        (
+            &mut v.widgets.inactive,
+            p.field_bg,
+            p.text,
+            Stroke::new(1.0_f32, p.field_border),
+        ),
+        (
+            &mut v.widgets.hovered,
+            p.surface_hi,
+            p.text,
+            Stroke::new(1.0_f32, p.muted),
+        ),
+        (
+            &mut v.widgets.active,
+            p.surface_hi,
+            p.text,
+            Stroke::new(1.0_f32, p.accent),
+        ),
+        (
+            &mut v.widgets.open,
+            p.field_bg,
+            p.text,
+            Stroke::new(1.0_f32, p.field_border),
+        ),
+    ] {
+        vis.rounding = r;
+        vis.expansion = 0.0;
+        vis.bg_fill = fill;
+        vis.weak_bg_fill = fill;
+        vis.fg_stroke = Stroke::new(1.0_f32, fg);
+        vis.bg_stroke = border;
+    }
+    v
+}
+
+/// Width of one line of text in the current scaled style.
+fn text_width(ui: &egui::Ui, text: &str, style: &TextStyle) -> f32 {
+    let font_id = style.resolve(ui.style());
+    ui.fonts(|f| {
+        f.layout_no_wrap(text.to_owned(), font_id, Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+/// Shorten a line with an ellipsis so it fits in `max_w`. Used for the model
+/// name: a long model must never collide with the GPU readout.
+fn truncate_text(ui: &egui::Ui, text: &str, style: &TextStyle, max_w: f32) -> String {
+    if text_width(ui, text, style) <= max_w {
+        return text.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut trial = String::with_capacity(out.len() + 4);
+        trial.push_str(&out);
+        trial.push(ch);
+        trial.push_str(ELLIPSIS);
+        if text_width(ui, &trial, style) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str(ELLIPSIS);
+    out
+}
+
+/// The card reserves the footer row only when it has something to say: an
+/// offline notice while disconnected, the model name (which also keeps the
+/// height stable across live/cached transitions), or "上次请求" when showing
+/// cached rates. Otherwise the window shrinks so no empty band is left.
+fn card_footer_visible(off: bool, s: &Summary) -> bool {
+    off || !s.model.is_empty() || (!s.pp_live && !s.tg_live && (s.pp > 0.0 || s.tg > 0.0))
+}
+
+fn card_height(off: bool, s: &Summary, k: f32) -> f32 {
+    if card_footer_visible(off, s) {
+        CARD_H * k
+    } else {
+        CARD_H_BASE * k
+    }
+}
+
+/// Unified panel height: two paddings, two action rows, two hairline
+/// separators, three settings rows and the footer action row. Kept in one
+/// place so the window size and the painting code cannot drift.
+fn panel_height(k: f32) -> f32 {
+    let sep_h = 2.0 * SPACE_XS * k + 1.0;
+    2.0 * MENU_ROW_H * k + 3.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
+        + 2.0 * SPACE_S * k
+}
+
+/// Unified panel width: one surface, no submenu column.
+fn panel_width(k: f32) -> f32 {
+    PANEL_W * k
+}
+
+fn parse_port_text(text: &str) -> Option<u16> {
+    let t = text.trim();
+    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<u16>().ok().filter(|&v| v > 0)
+}
+
+/// Flat pill button painted from palette tokens. The explicit fill overrides
+/// egui's stock hover paint, so hover/press states are handled here.
+#[allow(clippy::too_many_arguments)]
+fn pill_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &str,
+    fill: Color32,
+    hover_fill: Color32,
+    text_color: Color32,
+    rounding: f32,
+    id_salt: impl std::hash::Hash,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    let pressed = resp.is_pointer_button_down_on();
+    let fill = if resp.hovered() || pressed {
+        hover_fill
+    } else {
+        fill
+    };
+    if fill.a() > 0 {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(rounding), fill);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        TextStyle::Body.resolve(ui.style()),
+        text_color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One full-width row of the menu panel: left-aligned label on a hover wash.
+#[allow(clippy::too_many_arguments)]
+fn menu_row(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &str,
+    text_color: Color32,
+    p: &Palette,
+    k: f32,
+    id_salt: impl std::hash::Hash,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(CORNER_R * k), p.surface_hi);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + SPACE_M * k, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        TextStyle::Body.resolve(ui.style()),
+        text_color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Modern flat text field: rounded wash, hairline border, accent ring on
+/// focus (red when the contents are invalid). `numeric` keeps only digits so
+/// the port field can never contain garbage.
+#[allow(clippy::too_many_arguments)]
+fn text_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    width: f32,
+    height: f32,
+    p: &Palette,
+    k: f32,
+    id_salt: &str,
+    danger: bool,
+    hint: &str,
+    numeric: bool,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let rounding = egui::Rounding::same(CONTROL_R * k);
+    ui.painter().rect_filled(rect, rounding, p.field_bg);
+    let inner = rect.shrink2(Vec2::new(SPACE_S * k, 0.0));
+    let inner_w = inner.width().max(10.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("field", id_salt))
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing = Vec2::ZERO;
+    let response = child.add(
+        egui::TextEdit::singleline(text)
+            .id(egui::Id::new(id_salt))
+            .font(TextStyle::Body)
+            .text_color(p.text)
+            .frame(false)
+            .margin(egui::Margin::ZERO)
+            .vertical_align(egui::Align::Center)
+            .desired_width(inner_w)
+            .min_size(Vec2::new(inner_w, height))
+            .hint_text(egui::RichText::new(hint).color(p.subtle)),
+    );
+    if numeric && response.changed() {
+        text.retain(|c| c.is_ascii_digit());
+        if text.len() > 5 {
+            text.truncate(5);
+        }
+    }
+    let border = if danger {
+        p.off
+    } else if response.has_focus() {
+        p.accent
+    } else if response.hovered() {
+        p.muted
+    } else {
+        p.field_border
+    };
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(if response.has_focus() { 1.5_f32 } else { 1.0_f32 }, border),
+    );
+    response
+}
+
+/// Slider with a track, accent fill, circular thumb and hover halo. Returns
+/// (changed, dragging): the value changed snapped to 0.1 like the old slider
+/// did, and whether the pointer drag is still active so the caller can
+/// freeze the window scale mid-drag.
+#[allow(clippy::too_many_arguments)]
+fn value_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    width: f32,
+    height: f32,
+    p: &Palette,
+    k: f32,
+) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click_and_drag());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    let min = *range.start();
+    let max = *range.end();
+    let thumb_r = 7.0 * k;
+    let track_h = 4.0 * k;
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left() + thumb_r, rect.center().y - track_h / 2.0),
+        Pos2::new(rect.right() - thumb_r, rect.center().y + track_h / 2.0),
+    );
+    let mut changed = false;
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let snapped = ((min + t * (max - min)) * 10.0).round() / 10.0;
+            if (snapped - *value).abs() > f32::EPSILON {
+                *value = snapped.clamp(min, max);
+                changed = true;
+            }
+        }
+    }
+    let t = ((*value - min) / (max - min)).clamp(0.0, 1.0);
+    let cx = track.left() + t * track.width();
+    let cy = rect.center().y;
+    let painter = ui.painter();
+    painter.rect_filled(track, egui::Rounding::same(PILL_R * k), p.track);
+    let filled = Rect::from_min_max(track.min, Pos2::new(cx, track.max.y));
+    painter.rect_filled(filled, egui::Rounding::same(PILL_R * k), p.accent);
+    if resp.hovered() || resp.dragged() {
+        painter.circle_filled(
+            Pos2::new(cx, cy),
+            thumb_r + 4.0 * k,
+            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 36),
+        );
+    }
+    painter.circle(
+        Pos2::new(cx, cy),
+        thumb_r,
+        p.card_bg,
+        Stroke::new(2.0 * k, p.accent),
+    );
+    (changed, resp.dragged())
+}
+
+/// Minimal pushpin: rounded head bar, short neck and a tapered needle.
+fn paint_pushpin(painter: &egui::Painter, center: Pos2, k: f32, color: Color32) {
+    let cx = center.x;
+    let cy = center.y;
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx, cy - 3.8 * k), Vec2::new(9.0 * k, 4.4 * k)),
+        egui::Rounding::same(1.8 * k),
+        color,
+    );
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx, cy + 0.3 * k), Vec2::new(2.6 * k, 5.2 * k)),
+        egui::Rounding::same(1.2 * k),
+        color,
+    );
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(cx - 1.3 * k, cy + 2.2 * k),
+            Pos2::new(cx + 1.3 * k, cy + 2.2 * k),
+            Pos2::new(cx, cy + 5.4 * k),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Minimal gear for the settings entry: a ring with eight radial teeth and
+/// an open hub, drawn with strokes so the card background shows through.
+fn paint_gear(painter: &egui::Painter, center: Pos2, k: f32, color: Color32) {
+    let ring_r = 4.2 * k;
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::PI / 4.0;
+        let dir = Vec2::new(a.cos(), a.sin());
+        painter.line_segment(
+            [center + dir * (ring_r - 0.6 * k), center + dir * (ring_r + 1.8 * k)],
+            Stroke::new(2.0 * k, color),
+        );
+    }
+    painter.circle_stroke(center, ring_r, Stroke::new(1.8 * k, color));
+}
+
+fn fmt_rate(v: f64, have: bool) -> String {
+    if !have {
+        return "—".to_string();
+    }
+    if v >= 10000.0 {
+        format!("{:.0}k", v / 1000.0)
+    } else if v >= 1000.0 {
+        format!("{:.1}k", v / 1000.0)
+    } else if v >= 10.0 {
+        format!("{:.0}", v)
+    } else {
+        format!("{:.1}", v)
+    }
+}
+
+/// Bundle a CJK fallback font: egui's default fonts (Ubuntu/Hack/emoji)
+/// have no Chinese glyphs, so labels would render as boxes. This is a
+/// subset of Noto Sans SC (SIL OFL 1.1) covering the characters used by
+/// the UI. Inserted after Ubuntu-Light in the Proportional family, so
+/// Latin text still uses Ubuntu and only CJK glyphs fall back to it.
+fn setup_fonts(cc: &eframe::CreationContext<'_>) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "NotoSansSC".to_owned(),
+        egui::FontData::from_static(include_bytes!("../fonts/noto-sc.ttf")),
+    );
+    if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        let insert_at = prop
+            .iter()
+            .position(|name| name == "Ubuntu-Light")
+            .map(|i| i + 1)
+            .unwrap_or(prop.len());
+        prop.insert(insert_at, "NotoSansSC".to_owned());
+    }
+    cc.egui_ctx.set_fonts(fonts);
+}
+
+// ------------------------------------------------------------------ App
+
+struct App {
+    summary: Arc<Mutex<Summary>>,
+    server: Arc<Mutex<ServerCfg>>,
+    cfg: Config,
+    /// True while the unified panel (quick actions + settings) is open. The
+    /// card stays drawn and anchored; the window only grows to include the
+    /// panel.
+    panel_open: bool,
+    /// Screen-space anchor of the panel, set when it opens. The card's
+    /// configured position (cfg.x/cfg.y) is never changed by it.
+    panel_anchor: Option<Pos2>,
+    /// When the panel opened; guards the focus-loss dismiss and drives the
+    /// slide-in rise animation.
+    panel_opened_at: std::time::Instant,
+    /// True once the panel has held keyboard focus; guards outside-click
+    /// dismissal so an unactivated right-click cannot close it at once.
+    panel_had_focus: bool,
+    /// --settings at startup: open the panel on the first frame.
+    open_settings_at_start: bool,
+    /// True right after the panel opened: the click that opened it (right
+    /// click or gear) must not also count as a dismiss-the-panel click in
+    /// the same frame, or the panel closes instantly.
+    panel_open_click: bool,
+    /// Throttle for the poller-stale watchdog warning.
+    last_stale_warn: std::time::Instant,
+    /// Port is edited as text so it shares the exact field design with the
+    /// host field; the parsed value is written back to `cfg.port`.
+    port_text: String,
+    drag_offset: Option<Vec2>,
+    initialized: bool,
+    /// Font scale currently applied to style and window size. Follows the
+    /// config every frame, except while the unified panel is open: there it
+    /// freezes at the scale the panel opened with, so a mid-drag resize can
+    /// never remap the slider pointer (the old 28 <-> 14.5 oscillation).
+    k_apply: f32,
+    base_style: egui::Style,
+    /// Last style inputs pushed to egui. Re-applying an identical style every
+    /// idle frame made egui rebuild its style on each pass for no reason.
+    applied_style: Option<(f32, bool)>,
+    /// Last always-on-top value sent to the viewport; sending a window-level
+    /// command every frame generates a window event and a redundant repaint.
+    applied_window_level: Option<bool>,
+    last_size: Vec2,
+    /// Last rounded-region parts applied to this window ((x, y, w, h, r) in
+    /// physical pixels, window-relative), so a steady geometry does not
+    /// re-create the region every frame.
+    last_region: Vec<(i32, i32, i32, i32, i32)>,
+    /// Throttle for config writes while the font slider is dragged.
+    last_save: std::time::Instant,
+    /// Throttle for the font-slider log line.
+    font_log_at: std::time::Instant,
+}
+
+impl App {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        summary: Arc<Mutex<Summary>>,
+        server: Arc<Mutex<ServerCfg>>,
+        cfg: Config,
+        open_settings: bool,
+    ) -> Self {
+        setup_fonts(cc);
+        let base_style = (*cc.egui_ctx.style()).clone();
+        let port_text = cfg.port.to_string();
+        let k_apply = cfg.font_size / BASE_FONT;
+        Self {
+            summary,
+            server,
+            cfg,
+            panel_open: false,
+            panel_anchor: None,
+            panel_opened_at: std::time::Instant::now(),
+            panel_had_focus: false,
+            open_settings_at_start: open_settings,
+            panel_open_click: false,
+            last_stale_warn: std::time::Instant::now(),
+            port_text,
+            drag_offset: None,
+            initialized: false,
+            k_apply,
+            base_style,
+            applied_style: None,
+            applied_window_level: None,
+            last_size: Vec2::new(CARD_W, CARD_H),
+            last_region: Vec::new(),
+            last_save: std::time::Instant::now(),
+            font_log_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Push host/port to the poller thread.
+    fn sync_server(&self) {
+        let mut g = self.server.lock().unwrap();
+        g.host = self.cfg.host.clone();
+        g.port = self.cfg.port;
+    }
+
+    fn scale(&self) -> f32 {
+        self.cfg.font_size / BASE_FONT
+    }
+
+    /// Move the card to the top-right of the monitor it is currently on.
+    fn move_to_top_right(&mut self, ctx: &egui::Context) {
+        let ms = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(Vec2::new(1920.0, 1080.0));
+        let cw = CARD_W * self.scale();
+        self.cfg.x = (ms.x - cw - 40.0).max(0.0);
+        self.cfg.y = 60.0;
+    }
+
+    /// Open the unified panel anchored at `anchor_screen` (screen space).
+    /// Offsets slightly down-right of the trigger and clamps to the monitor;
+    /// freezes the font scale for this open.
+    fn open_panel(&mut self, ctx: &egui::Context, anchor_screen: Vec2) {
+        self.panel_open = true;
+        self.panel_opened_at = std::time::Instant::now();
+        self.panel_had_focus = false;
+        self.port_text = self.cfg.port.to_string();
+        self.last_save = std::time::Instant::now();
+        self.k_apply = self.scale();
+        let k = self.k_apply;
+        let w = panel_width(k);
+        let h = panel_height(k);
+        let mut pos = anchor_screen + Vec2::new(SPACE_XS * k, SPACE_XS * k);
+        if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
+            pos.x = pos.x.clamp(0.0, (ms.x - w).max(0.0));
+            pos.y = pos.y.clamp(0.0, (ms.y - h).max(0.0));
+        }
+        self.panel_anchor = Some(Pos2::new(pos.x, pos.y));
+        self.panel_open_click = true;
+        log::info("panel opened");
+    }
+
+    // ---------------------------------------------------------- Card surface
+
+    fn card_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        s: &Summary,
+        off: bool,
+        p: &Palette,
+        k: f32,
+    ) {
+        let w = CARD_W * k;
+        let header_area_h = (CARD_TOP + CARD_HEADER_H) * k;
+        let (top_rect, top_resp) =
+            ui.allocate_exact_size(Vec2::new(w, header_area_h), egui::Sense::click_and_drag());
+
+        // --- Dragging moves the native window ---
+        #[cfg(windows)]
+        {
+            if top_resp.drag_started() {
+                if let (Some(hwnd), Some((cx, cy))) =
+                    (native::find_hud(), native::cursor_pos_px())
+                {
+                    if let Some((wx, wy)) = native::window_pos_px(hwnd) {
+                        self.drag_offset = Some(Vec2::new((cx - wx) as f32, (cy - wy) as f32));
+                    }
+                }
+            } else if top_resp.dragged() {
+                if let (Some(hwnd), Some((cx, cy)), Some(grab)) = (
+                    native::find_hud(),
+                    native::cursor_pos_px(),
+                    self.drag_offset,
+                ) {
+                    let nx = cx - grab.x.round() as i32;
+                    let ny = cy - grab.y.round() as i32;
+                    native::set_window_pos(hwnd, nx, ny);
+                    let ppp = ctx.pixels_per_point();
+                    self.cfg.x = nx as f32 / ppp;
+                    self.cfg.y = ny as f32 / ppp;
+                }
+            } else if top_resp.drag_stopped() {
+                self.drag_offset = None;
+                save_config(&self.cfg);
+            }
+        }
+        #[cfg(unix)]
+        {
+            if top_resp.drag_started() {
+                if let Some(cursor) = top_resp.interact_pointer_pos() {
+                    self.drag_offset = Some(cursor.to_vec2());
+                }
+            } else if top_resp.dragged() {
+                if let (Some(cursor), Some(grab)) =
+                    (top_resp.interact_pointer_pos(), self.drag_offset)
+                {
+                    if let Some(outer_min) =
+                        ctx.input(|i| i.viewport().outer_rect.map(|r| r.min.to_vec2()))
+                    {
+                        let cursor_screen = outer_min + cursor.to_vec2();
+                        let new_pos = cursor_screen - grab;
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                            new_pos.x, new_pos.y,
+                        )));
+                        self.cfg.x = new_pos.x;
+                        self.cfg.y = new_pos.y;
+                    }
+                }
+            } else if top_resp.drag_stopped() {
+                self.drag_offset = None;
+                save_config(&self.cfg);
+            }
+        }
+
+        let pad = SPACE_L * k;
+        let center_y = top_rect.top() + (CARD_TOP + CARD_HEADER_H / 2.0) * k;
+
+        // Status dot, with a soft halo while the engine is doing work.
+        let dot_r = 4.0 * k;
+        let dot_cx = top_rect.left() + pad + 2.0 * k;
+        let dot_color = state_color(s.state, p);
+        if matches!(s.state, State::Reading | State::Generating | State::Loading) {
+            ui.painter().circle_filled(
+                Pos2::new(dot_cx, center_y),
+                dot_r + 3.5 * k,
+                Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 40),
+            );
+        }
+        ui.painter()
+            .circle_filled(Pos2::new(dot_cx, center_y), dot_r, dot_color);
+
+        // Pin geometry and hover wash.
+        let pin_cx = top_rect.right() - pad - 9.0 * k;
+        let pin_zone = Rect::from_min_max(
+            Pos2::new(pin_cx - 15.0 * k, top_rect.top()),
+            Pos2::new(top_rect.right(), top_rect.bottom()),
+        );
+        if top_resp
+            .hover_pos()
+            .map(|q| pin_zone.contains(q))
+            .unwrap_or(false)
+        {
+            ui.painter()
+                .circle_filled(Pos2::new(pin_cx, center_y), 11.0 * k, p.surface_hi);
+        }
+
+        // Gear (settings entry) sits left of the pin; its zone opens the
+        // unified panel below the card header.
+        let gear_cx = pin_cx - 26.0 * k;
+        let gear_zone = Rect::from_min_max(
+            Pos2::new(gear_cx - 13.0 * k, top_rect.top()),
+            Pos2::new(pin_cx - 13.0 * k, top_rect.bottom()),
+        );
+        if top_resp
+            .hover_pos()
+            .map(|q| gear_zone.contains(q))
+            .unwrap_or(false)
+        {
+            ui.painter()
+                .circle_filled(Pos2::new(gear_cx, center_y), 11.0 * k, p.surface_hi);
+        }
+
+        // GPU readout, then the model name in whatever width remains. The
+        // model ellipsizes instead of colliding with the GPU text.
+        let gpu_right = gear_cx - 13.0 * k;
+        let gpu_w = if s.gpu.is_empty() {
+            0.0
+        } else {
+            text_width(ui, &s.gpu, &TextStyle::Small)
+        };
+        if !s.gpu.is_empty() {
+            ui.painter().text(
+                Pos2::new(gpu_right, center_y),
+                Align2::RIGHT_CENTER,
+                &s.gpu,
+                TextStyle::Small.resolve(ui.style()),
+                p.muted,
+            );
+        }
+        let title_x = dot_cx + dot_r + 5.0 * k;
+        let title_max = (gpu_right - gpu_w - 6.0 * k - title_x).max(20.0 * k);
+        // The model name lives in the footer row, on the same y as "上次请求",
+        // so the header stays short and the window size never jumps.
+        let head = state_text(s.state).to_string();
+        let head = truncate_text(ui, &head, &TextStyle::Small, title_max);
+        ui.painter().text(
+            Pos2::new(title_x, center_y),
+            Align2::LEFT_CENTER,
+            &head,
+            TextStyle::Small.resolve(ui.style()),
+            p.text,
+        );
+
+        let pin_color = if self.cfg.pinned {
+            p.accent
+        } else {
+            p.subtle
+        };
+        paint_pushpin(ui.painter(), Pos2::new(pin_cx, center_y), k, pin_color);
+        let gear_color = if self.panel_open { p.accent } else { p.subtle };
+        paint_gear(ui.painter(), Pos2::new(gear_cx, center_y), k, gear_color);
+
+        // Click on pin zone toggles pin; click on gear opens the panel.
+        if top_resp.clicked() {
+            let pos = top_resp.interact_pointer_pos().unwrap_or_default();
+            if pin_zone.contains(pos) {
+                self.cfg.pinned = !self.cfg.pinned;
+                save_config(&self.cfg);
+            } else if gear_zone.contains(pos) {
+                let outer_min = ctx
+                    .input(|i| i.viewport().outer_rect.map(|r| r.min))
+                    .unwrap_or(Pos2::new(self.cfg.x, self.cfg.y));
+                let anchor = outer_min.to_vec2()
+                    + Vec2::new(gear_cx - 13.0 * k, header_area_h + 2.0 * k);
+                self.open_panel(ctx, anchor);
+            }
+        }
+
+        // PP / TG rows: colour bar, label, description, rate and unit. Values
+        // share one right edge per row; a hairline separates the two rows.
+        ui.add_space(CARD_ROW_GAP * k);
+        let stats_h = 2.0 * CARD_ROW_H * k;
+        let (stats_rect, _) = ui.allocate_exact_size(Vec2::new(w, stats_h), egui::Sense::hover());
+        let unit_w = text_width(ui, "tok/s", &TextStyle::Small);
+        for (row, (label, sub, val, live, is_pp)) in [
+            ("PP", "提示词读取", s.pp, s.pp_live, true),
+            ("TG", "生成", s.tg, s.tg_live, false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let row_top = stats_rect.top() + row as f32 * CARD_ROW_H * k;
+            let cy = row_top + CARD_ROW_H * k / 2.0;
+            let rate_color = if off {
+                p.subtle
+            } else if *live {
+                if *is_pp {
+                    p.read
+                } else {
+                    p.gen
+                }
+            } else {
+                p.rate_idle
+            };
+            let bar = Rect::from_center_size(
+                Pos2::new(stats_rect.left() + pad + 1.5 * k, cy),
+                Vec2::new(3.0 * k, 14.0 * k),
+            );
+            ui.painter()
+                .rect_filled(bar, egui::Rounding::same(PILL_R * k), rate_color);
+            ui.painter().text(
+                Pos2::new(bar.right() + 7.0 * k, cy),
+                Align2::LEFT_CENTER,
+                label,
+                TextStyle::Body.resolve(ui.style()),
+                p.text,
+            );
+            ui.painter().text(
+                Pos2::new(stats_rect.left() + pad + 36.0 * k, cy),
+                Align2::LEFT_CENTER,
+                sub,
+                TextStyle::Small.resolve(ui.style()),
+                p.subtle,
+            );
+            let rate_str = fmt_rate(*val, *live || *val > 0.0);
+            let unit_x = stats_rect.right() - pad;
+            let value_x = unit_x - unit_w - 6.0 * k;
+            ui.painter().text(
+                Pos2::new(value_x, cy),
+                Align2::RIGHT_CENTER,
+                &rate_str,
+                TextStyle::Heading.resolve(ui.style()),
+                rate_color,
+            );
+            ui.painter().text(
+                Pos2::new(unit_x, cy),
+                Align2::RIGHT_CENTER,
+                "tok/s",
+                TextStyle::Small.resolve(ui.style()),
+                p.subtle,
+            );
+            if row == 0 {
+                let y = row_top + CARD_ROW_H * k;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(stats_rect.left() + pad, y),
+                        Pos2::new(stats_rect.right() - pad, y),
+                    ],
+                    Stroke::new(1.0_f32, p.hairline),
+                );
+            }
+        }
+
+        // Footer: the offline notice on the left, or the "last request" hint
+        // on the right. No wall-clock stamp — the card wraps its content.
+        if card_footer_visible(off, s) {
+            let (foot_rect, _) =
+                ui.allocate_exact_size(Vec2::new(w, CARD_FOOTER_H * k), egui::Sense::hover());
+            let fy = foot_rect.center().y;
+            let cached_hint = !off && !s.pp_live && !s.tg_live && (s.pp > 0.0 || s.tg > 0.0);
+            if off {
+                ui.painter().text(
+                    Pos2::new(foot_rect.left() + pad, fy),
+                    Align2::LEFT_CENTER,
+                    "离线 · 重试中",
+                    TextStyle::Small.resolve(ui.style()),
+                    p.subtle,
+                );
+            } else if !s.model.is_empty() {
+                // Model name on the footer line; leave room for the cached
+                // hint on the right so the two never collide.
+                let right_w = if cached_hint {
+                    text_width(ui, "上次请求", &TextStyle::Small) + 8.0 * k
+                } else {
+                    0.0
+                };
+                let max_w = (foot_rect.width() - 2.0 * pad - right_w).max(20.0 * k);
+                let name = truncate_text(ui, &s.model, &TextStyle::Small, max_w);
+                ui.painter().text(
+                    Pos2::new(foot_rect.left() + pad, fy),
+                    Align2::LEFT_CENTER,
+                    &name,
+                    TextStyle::Small.resolve(ui.style()),
+                    p.text,
+                );
+            }
+            if cached_hint {
+                ui.painter().text(
+                    Pos2::new(foot_rect.right() - pad, fy),
+                    Align2::RIGHT_CENTER,
+                    "上次请求",
+                    TextStyle::Small.resolve(ui.style()),
+                    p.subtle,
+                );
+            }
+        }
+
+        // Right-click opens the unified panel at the cursor. The card keeps
+        // its size and position; the window only grows to include the panel
+        // (see update()), and the card becomes non-interactive while the
+        // panel is open, like a native context menu.
+        if top_resp.secondary_clicked() {
+            let ptr = ctx
+                .input(|i| i.pointer.latest_pos())
+                .unwrap_or(Pos2::new(self.cfg.x, self.cfg.y));
+            let outer_min = ctx
+                .input(|i| i.viewport().outer_rect.map(|r| r.min))
+                .unwrap_or(Pos2::new(self.cfg.x, self.cfg.y));
+            self.open_panel(ctx, outer_min.to_vec2() + ptr.to_vec2());
+        }
+    }
+
+    /// Unified panel content: quick actions, the grouped settings rows and
+    /// the footer actions, all inside one rounded surface anchored near the
+    /// trigger. Every row resolves its text through the shared
+    /// TextStyle::Body, so menu rows and settings labels never drift apart.
+    fn panel_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let k = self.k_apply;
+        let p = palette(self.cfg.light);
+        let pad = SPACE_S * k;
+        let item_h = MENU_ROW_H * k;
+        let row_h = SETTINGS_ROW_H * k;
+        let sep_h = 2.0 * SPACE_XS * k + 1.0;
+        let action_h = 32.0 * k;
+        let w = panel_width(k);
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let origin = ui.max_rect().min;
+        let mut dirty = false;
+
+        // Backdrop: the panel surface first so the rows sit on it.
+        ui.painter().rect(
+            Rect::from_min_size(origin, Vec2::new(w, panel_height(k))),
+            egui::Rounding::same(MENU_R * k),
+            p.menu_bg,
+            Stroke::new(1.0_f32, p.menu_border),
+        );
+        let sep = |ui: &egui::Ui, x1: f32, x2: f32, y: f32| {
+            ui.painter().line_segment(
+                [Pos2::new(x1, y), Pos2::new(x2, y)],
+                Stroke::new(1.0_f32, p.hairline),
+            );
+        };
+
+        // --- Quick action rows ---
+        let mut y = origin.y + pad;
+        let mut clicks = [false; 2];
+        let mut row_rects: Vec<Rect> = Vec::new();
+        for (i, label) in [
+            if self.cfg.pinned { "取消置顶" } else { "置顶" },
+            "重置位置",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let rect =
+                Rect::from_min_size(Pos2::new(origin.x + pad, y), Vec2::new(w - 2.0 * pad, item_h));
+            let resp = menu_row(ui, rect, label, p.text, &p, k, ("panel_item", i));
+            if resp.clicked() {
+                clicks[i] = true;
+            }
+            row_rects.push(rect);
+            y += item_h;
+        }
+        sep(ui, origin.x + pad, origin.x + w - pad, y + SPACE_XS * k + 0.5);
+        y += sep_h;
+
+        // --- Grouped settings rows: address / font / skin ---
+        let group_rect = Rect::from_min_max(
+            Pos2::new(origin.x + pad + SPACE_S * k, y),
+            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 3.0 * row_h),
+        );
+        ui.painter().rect(
+            group_rect,
+            egui::Rounding::same(MENU_R * k),
+            p.surface,
+            Stroke::new(1.0_f32, p.hairline),
+        );
+        for i in 1..3 {
+            sep(
+                ui,
+                group_rect.left() + SPACE_M * k,
+                group_rect.right() - SPACE_M * k,
+                group_rect.top() + i as f32 * row_h,
+            );
+        }
+        let label_w = SETTINGS_LABEL_W * k;
+        let control_h = 30.0 * k;
+        let control_w = group_rect.width() - 2.0 * SPACE_M * k - label_w - SPACE_S * k;
+        let port_w = 64.0 * k;
+
+        // Row 1: server address. Host and port are two fields sharing one row.
+        {
+            let row = Rect::from_min_max(
+                group_rect.left_top(),
+                Pos2::new(group_rect.right(), group_rect.top() + row_h),
+            );
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("panel_addr_row")
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing = Vec2::new(SPACE_S * k, 0.0);
+            row_ui.add_space(SPACE_M * k);
+            let (label_rect, _) =
+                row_ui.allocate_exact_size(Vec2::new(label_w, control_h), egui::Sense::hover());
+            row_ui.painter().text(
+                label_rect.left_center(),
+                Align2::LEFT_CENTER,
+                "服务地址",
+                TextStyle::Body.resolve(row_ui.style()),
+                p.muted,
+            );
+            let host_w = (control_w - port_w - SPACE_S * k).max(60.0 * k);
+            if text_field(
+                &mut row_ui,
+                &mut self.cfg.host,
+                host_w,
+                control_h,
+                &p,
+                k,
+                "panel_host",
+                false,
+                "主机",
+                false,
+            )
+            .changed()
+            {
+                dirty = true;
+            }
+            let danger = parse_port_text(&self.port_text).is_none();
+            if text_field(
+                &mut row_ui,
+                &mut self.port_text,
+                port_w,
+                control_h,
+                &p,
+                k,
+                "panel_port",
+                danger,
+                "端口",
+                true,
+            )
+            .changed()
+            {
+                if let Some(port) = parse_port_text(&self.port_text) {
+                    self.cfg.port = port;
+                    dirty = true;
+                }
+            }
+        }
+
+        // Row 2: font size. Slider and readout share the control column.
+        {
+            let row = Rect::from_min_max(
+                Pos2::new(group_rect.left(), group_rect.top() + row_h),
+                Pos2::new(group_rect.right(), group_rect.top() + 2.0 * row_h),
+            );
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("panel_font_row")
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing = Vec2::new(SPACE_S * k, 0.0);
+            row_ui.add_space(SPACE_M * k);
+            let (label_rect, _) =
+                row_ui.allocate_exact_size(Vec2::new(label_w, control_h), egui::Sense::hover());
+            row_ui.painter().text(
+                label_rect.left_center(),
+                Align2::LEFT_CENTER,
+                "字体大小",
+                TextStyle::Body.resolve(row_ui.style()),
+                p.muted,
+            );
+            let value_w = 56.0 * k;
+            let slider_w = (control_w - value_w - SPACE_S * k).max(40.0 * k);
+            let (font_changed, _dragging) = value_slider(
+                &mut row_ui,
+                &mut self.cfg.font_size,
+                10.0..=28.0,
+                slider_w,
+                control_h,
+                &p,
+                k,
+            );
+            // Keyboard font control: with the panel open, Left/Right arrows
+            // step the font by half a point. Pointer hit-testing stays the
+            // primary path; this is the keyboard-accessible one.
+            let d = ui.ctx().input(|i| {
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    0.5
+                } else if i.key_pressed(egui::Key::ArrowLeft) {
+                    -0.5
+                } else {
+                    0.0
+                }
+            });
+            if d != 0.0 {
+                self.cfg.font_size = (self.cfg.font_size + d).clamp(10.0, 28.0);
+                dirty = true;
+                self.font_log_at = std::time::Instant::now();
+                log::info(&format!("font keys -> {:.1} pt", self.cfg.font_size));
+            }
+            if font_changed {
+                dirty = true;
+                if self.font_log_at.elapsed().as_secs() >= 1 {
+                    self.font_log_at = std::time::Instant::now();
+                    log::info(&format!("font slider -> {:.1} pt", self.cfg.font_size));
+                }
+            }
+            let (value_rect, _) =
+                row_ui.allocate_exact_size(Vec2::new(value_w, control_h), egui::Sense::hover());
+            row_ui.painter().text(
+                value_rect.right_center(),
+                Align2::RIGHT_CENTER,
+                format!("{:.1} pt", self.cfg.font_size),
+                TextStyle::Body.resolve(row_ui.style()),
+                p.muted,
+            );
+        }
+
+        // Row 3: skin. A pill track with an accent-filled selected segment.
+        {
+            let row = Rect::from_min_max(
+                Pos2::new(group_rect.left(), group_rect.top() + 2.0 * row_h),
+                Pos2::new(group_rect.right(), group_rect.bottom()),
+            );
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("panel_skin_row")
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing = Vec2::new(SPACE_S * k, 0.0);
+            row_ui.add_space(SPACE_M * k);
+            let (label_rect, _) =
+                row_ui.allocate_exact_size(Vec2::new(label_w, control_h), egui::Sense::hover());
+            row_ui.painter().text(
+                label_rect.left_center(),
+                Align2::LEFT_CENTER,
+                "皮肤",
+                TextStyle::Body.resolve(row_ui.style()),
+                p.muted,
+            );
+            let track_h = 32.0 * k;
+            let (track_rect, _) = row_ui
+                .allocate_exact_size(Vec2::new(control_w, track_h), egui::Sense::hover());
+            row_ui
+                .painter()
+                .rect_filled(track_rect, egui::Rounding::same(PILL_R * k), p.track);
+            let inner = track_rect.shrink(2.0 * k);
+            let seg_gap = 2.0 * k;
+            let seg_w = (inner.width() - seg_gap) / 2.0;
+            for (i, (label, want_light)) in
+                [("深色", false), ("浅色", true)].into_iter().enumerate()
+            {
+                let rect = Rect::from_min_size(
+                    Pos2::new(inner.left() + i as f32 * (seg_w + seg_gap), inner.top()),
+                    Vec2::new(seg_w, inner.height()),
+                );
+                let selected = self.cfg.light == want_light;
+                let (fill, hover, text_color) = if selected {
+                    (p.accent, p.accent_hover, p.on_accent)
+                } else {
+                    (Color32::TRANSPARENT, p.surface_hi, p.muted)
+                };
+                let resp = pill_button(
+                    &mut row_ui,
+                    rect,
+                    label,
+                    fill,
+                    hover,
+                    text_color,
+                    PILL_R * k,
+                    ("panel_skin_seg", i),
+                );
+                if resp.clicked() && !selected {
+                    self.cfg.light = want_light;
+                    dirty = true;
+                }
+            }
+        }
+        y += 3.0 * row_h;
+        sep(ui, origin.x + pad, origin.x + w - pad, y + SPACE_XS * k + 0.5);
+        y += sep_h;
+
+        // --- Footer: neutral reset left, red exit right ---
+        let reset_w = text_width(ui, "恢复默认", &TextStyle::Body) + 2.0 * SPACE_M * k;
+        let reset_rect =
+            Rect::from_min_size(Pos2::new(origin.x + pad, y), Vec2::new(reset_w, action_h));
+        let reset = pill_button(
+            ui,
+            reset_rect,
+            "恢复默认",
+            Color32::TRANSPARENT,
+            p.surface_hi,
+            p.muted,
+            PILL_R * k,
+            "panel_reset",
+        );
+        let exit_w = (text_width(ui, "退出", &TextStyle::Body) + 2.0 * SPACE_L * k).max(64.0 * k);
+        let exit_rect = Rect::from_min_size(
+            Pos2::new(origin.x + w - pad - exit_w, y),
+            Vec2::new(exit_w, action_h),
+        );
+        let exit = pill_button(
+            ui,
+            exit_rect,
+            "退出",
+            Color32::TRANSPARENT,
+            p.surface_hi,
+            p.off,
+            PILL_R * k,
+            "panel_exit",
+        );
+
+        // --- Actions ---
+        if clicks[0] {
+            self.cfg.pinned = !self.cfg.pinned;
+            save_config(&self.cfg);
+            self.close_panel(ctx);
+        }
+        if clicks[1] {
+            let ms = ctx
+                .input(|i| i.viewport().monitor_size)
+                .unwrap_or(Vec2::new(1920.0, 1080.0));
+            let cw = CARD_W * self.scale();
+            self.cfg.x = (ms.x - cw - 40.0).max(0.0);
+            self.cfg.y = 60.0;
+            save_config(&self.cfg);
+            self.close_panel(ctx);
+        }
+        if reset.clicked() {
+            self.cfg.host = DEFAULT_HOST.to_string();
+            self.cfg.port = DEFAULT_PORT;
+            self.port_text = DEFAULT_PORT.to_string();
+            self.cfg.font_size = BASE_FONT;
+            self.cfg.light = false;
+            dirty = true;
+        }
+        if exit.clicked() {
+            log::info("exit (panel)");
+            save_config(&self.cfg);
+            self.close_panel(ctx);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if dirty {
+            self.sync_server();
+            // Dragging the slider marks dirty on every frame; writing the
+            // config at 60 Hz on the UI thread stalled the message pump.
+            // Throttle to at most ~3 writes per second; the exit paths force
+            // a final save.
+            if self.last_save.elapsed().as_millis() >= 300 {
+                self.last_save = std::time::Instant::now();
+                save_config(&self.cfg);
+            }
+        }
+
+        // Like a native context menu: a primary click outside the panel, or
+        // another right click, dismisses it. The opening click itself is
+        // swallowed first (panel_open_click), otherwise the panel would
+        // close in the same frame it opened.
+        if self.panel_open_click {
+            self.panel_open_click = false;
+        } else if self.panel_open
+            && (ctx.input(|i| i.pointer.primary_clicked())
+                || ctx.input(|i| i.pointer.secondary_clicked()))
+        {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                let inside = row_rects.iter().any(|r| r.contains(pos))
+                    || group_rect.contains(pos)
+                    || reset_rect.contains(pos)
+                    || exit_rect.contains(pos);
+                if !inside {
+                    self.close_panel(ctx);
+                }
+            }
+        }
+    }
+
+    /// Close the unified panel: persist settings, sync the poller target and
+    /// hide. State only — update()'s next geometry pass shrinks the window
+    /// back to the card.
+    fn close_panel(&mut self, _ctx: &egui::Context) {
+        self.panel_open = false;
+        self.panel_anchor = None;
+        self.panel_had_focus = false;
+        self.sync_server();
+        self.last_save = std::time::Instant::now();
+        save_config(&self.cfg);
+    }
+}
+
+impl eframe::App for App {
+    // The settings view shares one transparent window with the card: every
+    // pixel outside the painted surfaces must fall through to the desktop.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let s = self.summary.lock().unwrap().clone();
+        // Watchdog: if the poller thread stops storing values the card would
+        // silently freeze on stale metrics; warn (throttled) and keep the UI
+        // repainting at 1 Hz so it stays interactive either way.
+        let age = s.updated_at.elapsed().as_secs_f64();
+        if age >= 8.0 && self.last_stale_warn.elapsed().as_secs_f64() >= 60.0 {
+            self.last_stale_warn = std::time::Instant::now();
+            log::warn(&format!("poller stale: no metrics update for {:.0}s", age));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        let off = s.state == State::Offline;
+        let p = palette(self.cfg.light);
+
+        // --- The card follows the font size and the skin live, except while
+        // the unified panel is open: there the scale freezes at the value
+        // the panel opened with, so dragging the font slider can never
+        // remap its own pointer (the old resize oscillation). ---
+        if !self.panel_open {
+            self.k_apply = self.scale();
+        }
+        let k = self.k_apply;
+
+        // --settings at startup: open the panel once, under the card.
+        if self.open_settings_at_start && !self.panel_open {
+            self.open_settings_at_start = false;
+            let anchor = Vec2::new(
+                self.cfg.x,
+                self.cfg.y + card_height(off, &s, k) + SPACE_M * k,
+            );
+            self.open_panel(ctx, anchor);
+        }
+
+        // --- Skin and font size style cache: rebuilding an identical style
+        // every idle frame made egui re-prepare its texture atlas for
+        // nothing. ---
+        let style_key = (k, self.cfg.light);
+        if self.applied_style != Some(style_key) {
+            let mut style = self.base_style.clone();
+            for (_, font) in style.text_styles.iter_mut() {
+                font.size *= k;
+            }
+            style.visuals = palette_visuals(&p, k, self.cfg.light);
+            ctx.set_style(style);
+            self.applied_style = Some(style_key);
+        }
+
+        // --- Always-on-top: only send the command when the pin changed. ---
+        if self.applied_window_level != Some(self.cfg.pinned) {
+            let level = if self.cfg.pinned {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            self.applied_window_level = Some(self.cfg.pinned);
+        }
+
+        // --- Default position on the first frame, if none was saved ---
+        if !self.initialized {
+            self.initialized = true;
+            if self.cfg.x < 0.0 || self.cfg.y < 0.0 {
+                self.move_to_top_right(ctx);
+                save_config(&self.cfg);
+            }
+        }
+
+        // --- Geometry: the card stays anchored at its configured position
+        // no matter what is open. The window only grows to the union of the
+        // card and any open popup, so a popup never replaces or moves the
+        // card; the card is drawn at the window-origin offset instead. ---
+        let card_rect = Rect::from_min_size(
+            Pos2::new(self.cfg.x, self.cfg.y),
+            Vec2::new(CARD_W * k, card_height(off, &s, k)),
+        );
+        // Panel rise animation: the panel slides in, then stays frozen.
+        let panel_progress = if self.panel_open {
+            (self.panel_opened_at.elapsed().as_secs_f32() / 0.18).min(1.0)
+        } else {
+            1.0
+        };
+        if self.panel_open && panel_progress < 1.0 {
+            ctx.request_repaint();
+        }
+        let rise = (1.0 - panel_progress) * 12.0 * k;
+
+        // Surfaces and their corner radii, screen space.
+        let mut parts: Vec<(Rect, f32)> = vec![(card_rect, CORNER_R * k)];
+        if self.panel_open {
+            if let Some(anchor) = self.panel_anchor {
+                parts.push((
+                    Rect::from_min_size(
+                        Pos2::new(anchor.x, anchor.y + rise),
+                        Vec2::new(panel_width(k), panel_height(k)),
+                    ),
+                    MENU_R * k,
+                ));
+            }
+        }
+        let mut union = parts[0].0;
+        for (r, _) in parts.iter().skip(1) {
+            union = union.union(*r);
+        }
+        let window_origin = union.min;
+        let window_size = union.size();
+
+        if (window_size - self.last_size).length() > 0.5 {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size));
+            self.last_size = window_size;
+        }
+        // The clip region follows every surface position change, not only
+        // size changes: during the settings rise the beside-placement keeps
+        // a constant window size while the panel slides.
+        #[cfg(windows)]
+        {
+            let ppp = ctx.pixels_per_point();
+            let region: Vec<(i32, i32, i32, i32, i32)> = parts
+                .iter()
+                .map(|(r, rad)| {
+                    (
+                        ((r.min.x - window_origin.x) * ppp).round() as i32,
+                        ((r.min.y - window_origin.y) * ppp).round() as i32,
+                        (r.width() * ppp).round() as i32,
+                        (r.height() * ppp).round() as i32,
+                        (rad * ppp).round() as i32,
+                    )
+                })
+                .collect();
+            if self.last_region != region {
+                if let Some(hwnd) = native::find_hud() {
+                    native::round_window_multi(hwnd, &region);
+                }
+                self.last_region = region;
+            }
+        }
+        // Move only when the target differs. During a card drag the drag
+        // handler owns the position (cfg is updated to match first); popups
+        // are open only while the card is not interactive.
+        #[cfg(windows)]
+        {
+            if let Some(hwnd) = native::find_hud() {
+                let ppp = ctx.pixels_per_point();
+                let target = (
+                    (window_origin.x * ppp).round() as i32,
+                    (window_origin.y * ppp).round() as i32,
+                );
+                if native::window_pos_px(hwnd) != Some(target) {
+                    native::set_window_pos(hwnd, target.0, target.1);
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let current = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+            if current
+                .map(|c| (c - window_origin).length() > 0.5)
+                .unwrap_or(true)
+            {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(window_origin));
+            }
+        }
+
+        // --- Content: one transparent panel. Every surface paints its own
+        // rounded background at its window-relative rect, card first, so a
+        // popup floats over the card instead of replacing it. ---
+        let to_local = |r: Rect| r.translate(-window_origin.to_vec2());
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::default()
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let card_local = to_local(card_rect);
+                ui.painter().rect(
+                    card_local,
+                    egui::Rounding::same(CORNER_R * k),
+                    p.card_bg,
+                    Stroke::new(1.0_f32, p.card_border),
+                );
+                let mut card_child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(card_local)
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+                if self.panel_open {
+                    // The panel is modal over the card: clicks must not reach
+                    // the widgets underneath, like a native context menu.
+                    card_child.disable();
+                }
+                self.card_ui(&mut card_child, ctx, &s, off, &p, k);
+                if self.panel_open {
+                    if let Some(anchor) = self.panel_anchor {
+                        let panel_local = to_local(Rect::from_min_size(
+                            Pos2::new(anchor.x, anchor.y + rise),
+                            Vec2::new(panel_width(k), panel_height(k)),
+                        ));
+                        let mut panel_child =
+                            ui.new_child(egui::UiBuilder::new().max_rect(panel_local));
+                        self.panel_ui(&mut panel_child, ctx);
+                    }
+                }
+            });
+
+        // --- Dismissal: focus loss after a grace period, like the old
+        // in-window popups; a focus flicker at open time cannot close them. ---
+        let grace = std::time::Duration::from_millis(400);
+        if self.panel_open {
+            let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+            if focused {
+                self.panel_had_focus = true;
+            } else if self.panel_had_focus {
+                let elapsed = self.panel_opened_at.elapsed();
+                if elapsed > grace {
+                    self.close_panel(ctx);
+                } else {
+                    ctx.request_repaint_after(grace - elapsed);
+                }
+            }
+        }
+
+        // --- Keyboard: Escape closes the panel; on a bare card it quits. ---
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.panel_open {
+                self.close_panel(ctx);
+            } else {
+                log::info("exit (escape)");
+                save_config(&self.cfg);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+}
+
+// ------------------------------------------------------------------ Single instance lock
+
+/// UTF-16, NUL-terminated name of the Windows single-instance mapping.
+/// `encode_utf16` does not append the terminator Win32 requires; leaving it
+/// off made CreateFileMappingW read past the buffer, so the app sometimes
+/// reported "already running" or failed with ERROR_PATH_NOT_FOUND.
+#[cfg(windows)]
+fn instance_mapping_name() -> Vec<u16> {
+    "basalt-monitor-hud"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Holds the single-instance lock for as long as it lives.
+///
+/// Unix: flock(LOCK_EX|LOCK_NB) on a lock file — the kernel releases it
+/// automatically when the process dies, so no stale-lock problem.
+/// Windows: a named file-mapping object. If CreateFileMapping reports
+/// ERROR_ALREADY_EXISTS, another instance holds the name; the object is
+/// destroyed by the OS when the last handle closes, again no stale state.
+struct Lock;
+
+#[cfg(unix)]
+impl Lock {
+    fn acquire() -> Option<Lock> {
+        let path = dirs::config_dir()?.join("basalt-monitor.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .ok()?;
+        use std::os::unix::io::AsRawFd;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret != 0 {
+            return None;
+        }
+        // Keep the file alive so the flock stays held.
+        std::mem::forget(file);
+        Some(Lock)
+    }
+}
+
+#[cfg(windows)]
+impl Lock {
+    fn acquire() -> Option<Lock> {
+        use std::ffi::c_void;
+        extern "system" {
+            fn CreateFileMappingW(
+                file: *mut c_void,
+                sa: *mut c_void,
+                protect: u32,
+                max_size_high: u32,
+                max_size_low: u32,
+                name: *const u16,
+            ) -> *mut c_void;
+            fn GetLastError() -> u32;
+            fn SetLastError(code: u32);
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        const INVALID_HANDLE_VALUE: *mut c_void = !0isize as *mut c_void;
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        const PAGE_READWRITE: u32 = 4;
+
+        // Page-file-backed named mapping: exists while any handle is open
+        // in this session. Session-local name (no Global\ prefix) because
+        // regular users lack SeCreateGlobalPrivilege. prot=0
+        // (PAGE_NOACCESS) is rejected on this machine, so use
+        // PAGE_READWRITE; we never touch the memory, the object only
+        // serves as a name holder.
+        let name = instance_mapping_name();
+        unsafe {
+            // GetLastError is only meaningful for the call just made. Clear
+            // it first: a stale error left by earlier startup work can look
+            // like "another instance is running" even though we just created
+            // the mapping, making the app refuse to start at all.
+            SetLastError(0);
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                0,
+                4096,
+                name.as_ptr(),
+            );
+            let err = GetLastError();
+            if h.is_null() {
+                crate::log::error(&format!(
+                    "lock: CreateFileMappingW failed, error {}",
+                    err
+                ));
+                return None;
+            }
+            if err == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return None;
+            }
+            // Never CloseHandle: the mapping stays alive until process
+            // exit, then the OS closes it and the name disappears.
+            let _ = h;
+        }
+        Some(Lock)
+    }
+}
+
+// ------------------------------------------------------------------ Main
+
+fn main() -> eframe::Result<()> {
+    std::panic::set_hook(Box::new(|info| {
+        let at = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        log::error(&format!("panic at {}: {}", at, info));
+    }));
+    // CLI args first — these never need the single-instance lock.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("basalt-monitor {}", VERSION);
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "用法: basalt-monitor [--version] [--reset] [--settings]\n\
+             Basalt prefill / decode 吞吐悬浮小组件。\n\
+             右键卡片可打开菜单与设置（服务地址、字体大小、皮肤）。\n\
+             --settings 启动时直接打开设置面板（测试/排障用）。\n\
+             配置: {}/basalt-monitor.json（位置、置顶、地址、字体、皮肤）",
+            dirs::config_dir()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|| "~/.config".to_string())
+        );
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--reset") {
+        if let Some(p) = state_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        println!("已清除保存的配置（位置、置顶、地址、字体、皮肤）。");
+        return Ok(());
+    }
+
+    let _lock = match Lock::acquire() {
+        Some(l) => l,
+        None => {
+            log::warn("second instance: lock held, exiting");
+            eprintln!("basalt-monitor is already running. Stop the old one first.");
+            std::process::exit(0);
+        }
+    };
+
+    let cfg = load_config();
+    let open_settings = args.iter().any(|a| a == "--settings");
+    log::info(&format!(
+        "start v{} font={:.1} host={}:{} pinned={} light={}",
+        VERSION, cfg.font_size, cfg.host, cfg.port, cfg.pinned, cfg.light
+    ));
+    let summary = Arc::new(Mutex::new(Summary::default()));
+    let server = Arc::new(Mutex::new(ServerCfg {
+        host: cfg.host.clone(),
+        port: cfg.port,
+    }));
+
+    // Initial position: use the saved one when available. Without a saved
+    // position the app places itself at the top-right of the monitor on the
+    // first frame (using DPI-correct monitor info reported by egui).
+    // Transparent: the surfaces must let the desktop show through, including
+    // the window area a popup extends over.
+    let mut viewport = ViewportBuilder::default()
+        .with_decorations(false)
+        .with_always_on_top()
+        .with_app_id("basalt-monitor")
+        .with_inner_size([CARD_W, CARD_H]);
+    viewport.transparent = Some(true);
+    if cfg.x >= 0.0 && cfg.y >= 0.0 {
+        viewport = viewport.with_position([cfg.x, cfg.y]);
+    }
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Basalt Monitor",
+        native_options,
+        Box::new(move |cc| {
+            // Poller: fetch metrics once per second and ask the UI to repaint
+            // whenever data changes. request_repaint works from a background
+            // thread under eframe.
+            let ctx = cc.egui_ctx.clone();
+            let summary_thread = Arc::clone(&summary);
+            let server_thread = Arc::clone(&server);
+            std::thread::spawn(move || {
+                let mut fails: u32 = 0;
+                loop {
+                    let snap = {
+                        let g = server_thread.lock().unwrap();
+                        ServerCfg {
+                            host: g.host.clone(),
+                            port: g.port,
+                        }
+                    };
+                    // One bad iteration (including a panic from a
+                    // dependency) must not kill the poller thread: the card
+                    // would otherwise freeze on stale metrics forever.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fetch_metrics(&snap)
+                    }));
+                    let mut s = match outcome {
+                        Ok(Ok(m)) => {
+                            if fails > 0 {
+                                log::info(&format!("poll recovered after {} failures", fails));
+                            }
+                            fails = 0;
+                            summarize(&m)
+                        }
+                        Ok(Err(e)) => {
+                            fails += 1;
+                            if fails == 1 || fails % 60 == 0 {
+                                log::warn(&format!("poll failed: {}", e));
+                            }
+                            Summary {
+                                state: State::Offline,
+                                ..Default::default()
+                            }
+                        }
+                        Err(p) => {
+                            fails += 1;
+                            let msg = if let Some(s) = p.downcast_ref::<&str>() {
+                                (*s).to_string()
+                            } else if let Some(s) = p.downcast_ref::<String>() {
+                                s.clone()
+                            } else {
+                                "unknown".to_string()
+                            };
+                            log::error(&format!("poll iteration panicked: {}", msg));
+                            Summary {
+                                state: State::Offline,
+                                ..Default::default()
+                            }
+                        }
+                    };
+                    s.updated_at = std::time::Instant::now();
+                    *summary_thread.lock().unwrap() = s;
+                    ctx.request_repaint();
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            });
+            Ok(Box::new(App::new(cc, summary, server, cfg, open_settings)))
+        }),
+    )
+}
+
+// ------------------------------------------------------------------ Tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metrics(json: &str) -> Metrics {
+        serde_json::from_str(json).expect("fixture parses")
+    }
+
+    #[test]
+    fn fmt_rate_picks_the_right_precision() {
+        assert_eq!(fmt_rate(0.0, false), "—");
+        assert_eq!(fmt_rate(0.4, true), "0.4");
+        assert_eq!(fmt_rate(999.4, true), "999");
+        assert_eq!(fmt_rate(6300.0, true), "6.3k");
+        assert_eq!(fmt_rate(12345.0, true), "12k");
+        assert_eq!(fmt_rate(10000.0, true), "10k");
+    }
+
+    #[test]
+    fn summarize_prefers_live_prefill_while_reading() {
+        let m = metrics(
+            r#"{"live":{"state":"reading","prefill_tok_s_mean":1234.5,"tok_s":7.0},
+                "requests":[{"prompt_tokens":900,"reused":0,"prompt_ms":100.0,
+                             "decode_tok_s":5.0}]}"#,
+        );
+        let s = summarize(&m);
+        assert_eq!(s.state, State::Reading);
+        assert!(s.pp_live);
+        assert_eq!(s.pp, 1234.5);
+        // tg is not live while reading, so it falls back to the request list.
+        assert!(!s.tg_live);
+        assert_eq!(s.tg, 5.0);
+    }
+
+    #[test]
+    fn summarize_falls_back_to_first_qualifying_request() {
+        let m = metrics(
+            r#"{"live":{"state":"idle"},"requests":[
+                {"prompt_tokens":600,"reused":200,"prompt_ms":0.0},
+                {"prompt_tokens":900,"reused":100,"prompt_ms":200.0},
+                {"prompt_tokens":9999,"reused":9000,"prompt_ms":50.0}]}"#,
+        );
+        let s = summarize(&m);
+        // 900-100 = 800 >= MIN_READ and ms > 0 -> 800 / 0.2 s.
+        assert_eq!(s.pp, 4000.0);
+        assert!(!s.pp_live);
+    }
+
+    #[test]
+    fn summarize_tg_takes_first_decode_value() {
+        let m = metrics(
+            r#"{"live":{"state":"generating"},
+                "requests":[{"decode_tok_s":null},{"decode_tok_s":42.5}]}"#,
+        );
+        let s = summarize(&m);
+        assert_eq!(s.tg, 42.5);
+    }
+
+    #[test]
+    fn summarize_gpu_format() {
+        let m = metrics(r#"{"hardware":{"gpus":[{"util":37,"temp":61},{"util":9,"temp":50}]}}"#);
+        assert_eq!(summarize(&m).gpu, "37% · 61°C");
+        let m2 = metrics(r#"{"hardware":{"gpus":[{"util":37}]}}"#);
+        assert_eq!(summarize(&m2).gpu, "37%");
+    }
+
+    #[test]
+    fn config_defaults_fill_missing_fields() {
+        let c = parse_config("{\"x\": 12.0}").expect("parses");
+        assert_eq!(c.x, 12.0);
+        assert_eq!(c.font_size, BASE_FONT);
+        assert!(c.pinned);
+        assert_eq!(c.port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn config_rejects_bom_and_garbage() {
+        assert!(parse_config("\u{feff}{\"x\":1}").is_none(), "serde_json rejects a BOM");
+        assert!(parse_config("not json").is_none());
+    }
+
+    #[test]
+    fn config_roundtrip() {
+        let c = Config {
+            x: 1.0,
+            y: 2.0,
+            pinned: false,
+            host: "h".into(),
+            port: 9,
+            font_size: 18.3,
+            light: true,
+        };
+        let s = serde_json::to_string(&c).unwrap();
+        let back = parse_config(&s).unwrap();
+        assert_eq!(back.font_size, 18.3);
+        assert!(!back.pinned && back.light);
+    }
+
+    #[test]
+    fn scale_follows_font_size() {
+        // App::scale() is cfg.font_size / BASE_FONT; reproduce its arithmetic.
+        assert_eq!(Config::default().font_size / BASE_FONT, 1.0);
+        let mut cfg = Config::default();
+        cfg.font_size = 28.0;
+        assert_eq!(cfg.font_size / BASE_FONT, 2.0);
+        cfg.font_size = 18.3;
+        assert!((cfg.font_size / BASE_FONT - 1.3071428).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spacing_and_radii_follow_the_scale_table() {
+        // The settings/menu rhythm must come from the project scale table:
+        // spacing 4/8/12/16/20/24, radii 8/12/16/20/999.
+        for s in [SPACE_XS, SPACE_S, SPACE_M, SPACE_L] {
+            assert!(matches!(s, 4.0 | 8.0 | 12.0 | 16.0 | 20.0 | 24.0));
+        }
+        assert!(matches!(CORNER_R, 8.0 | 12.0 | 16.0 | 20.0 | 999.0));
+        assert!(matches!(MENU_R, 8.0 | 12.0 | 16.0 | 20.0 | 999.0));
+        assert!(matches!(CONTROL_R, 8.0 | 12.0 | 16.0 | 20.0 | 999.0));
+        assert!(matches!(PILL_R, 8.0 | 12.0 | 16.0 | 20.0 | 999.0));
+    }
+
+    #[test]
+    fn card_height_only_reserves_footer_when_needed() {
+        let mut s = Summary::default();
+        s.state = State::Idle;
+        assert!(!card_footer_visible(false, &s));
+        assert_eq!(card_height(false, &s, 1.0), CARD_H_BASE);
+        assert_eq!(card_height(false, &s, 1.5), CARD_H_BASE * 1.5);
+        // Cached (non-live) rates need the "上次请求" footer.
+        s.pp = 123.0;
+        assert!(card_footer_visible(false, &s));
+        assert_eq!(card_height(false, &s, 1.0), CARD_H);
+        // A live rate takes over, so the footer is no longer needed.
+        s.pp_live = true;
+        assert!(!card_footer_visible(false, &s));
+        assert_eq!(card_height(false, &s, 1.0), CARD_H_BASE);
+        // The model name keeps the footer (and the height) alive even while
+        // live, so the window never jumps between live and cached states.
+        s.model = "qwen".to_string();
+        assert!(card_footer_visible(false, &s));
+        assert_eq!(card_height(false, &s, 1.0), CARD_H);
+        // Offline always shows "离线 · 重试中".
+        assert!(card_footer_visible(true, &s));
+        assert_eq!(card_height(true, &s, 1.0), CARD_H);
+    }
+
+    #[test]
+    fn port_text_validation() {
+        assert_eq!(parse_port_text("8080"), Some(8080));
+        assert_eq!(parse_port_text(" 80 "), Some(80));
+        assert_eq!(parse_port_text("1"), Some(1));
+        assert_eq!(parse_port_text(""), None);
+        assert_eq!(parse_port_text("0"), None);
+        assert_eq!(parse_port_text("65536"), None);
+        assert_eq!(parse_port_text("80a"), None);
+        assert_eq!(parse_port_text(":80"), None);
+    }
+
+    #[test]
+    fn visuals_are_derived_from_the_palette() {
+        for light in [false, true] {
+            let p = palette(light);
+            let v = palette_visuals(&p, 1.0, light);
+            assert_eq!(v.extreme_bg_color, p.field_bg);
+            assert_eq!(v.override_text_color, Some(p.text));
+            assert_eq!(v.selection.bg_fill, p.accent);
+            assert_eq!(v.panel_fill, p.card_bg);
+            assert_eq!(v.widgets.inactive.bg_stroke.color, p.field_border);
+            assert_eq!(v.text_cursor.stroke.color, p.accent);
+        }
+        assert_ne!(palette(true).card_bg, palette(false).card_bg);
+    }
+
+    #[test]
+    fn truncate_text_fits_the_budget() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let full = "空闲 · Qwen4-35B-A3B-STQ-3.000b";
+                assert_eq!(truncate_text(ui, full, &TextStyle::Small, 10_000.0), full);
+                let clipped = truncate_text(ui, full, &TextStyle::Small, 40.0);
+                assert!(clipped.ends_with('…'));
+                assert_ne!(clipped, full);
+                assert!(text_width(ui, &clipped, &TextStyle::Small) <= 40.0 + 0.01);
+            });
+        });
+    }
+
+    #[test]
+    fn panel_dimensions_follow_shared_metrics() {
+        // Two action rows + three settings rows + footer + two separators
+        // + top/bottom padding, all from the shared scale table.
+        let expected_h = 2.0 * MENU_ROW_H
+            + 3.0 * SETTINGS_ROW_H
+            + 32.0
+            + 2.0 * (2.0 * SPACE_XS + 1.0)
+            + 2.0 * SPACE_S;
+        assert!((panel_height(1.0) - expected_h).abs() < 1e-4);
+        assert_eq!(panel_width(1.0), PANEL_W);
+        assert!(panel_height(1.5) > panel_height(1.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn instance_mapping_name_is_nul_terminated() {
+        let name = instance_mapping_name();
+        assert_eq!(name.last(), Some(&0));
+        assert_eq!(name.len(), "basalt-monitor-hud".len() + 1);
+    }
+}

@@ -1,6 +1,6 @@
-# Basalt HUD
+# Basalt Monitor
 
-Basalt 的 prefill / decode 吞吐悬浮小组件（C + GTK3）。
+Basalt 的 prefill / decode 吞吐悬浮小组件，跨平台版本（Windows / Linux / macOS）。
 
 每秒读取一次 Basalt 服务的 `http://127.0.0.1:8080/metrics`（JSON 快照），
 在桌面右上角画一张置顶小卡片，显示当前 prefill（PP）和 decode（TG）速率、
@@ -12,37 +12,86 @@ Basalt 的 prefill / decode 吞吐悬浮小组件（C + GTK3）。
   ≥ 512 个新 token 的请求的读取速率。
 - **TG**：正在生成时取 `live.tok_s`；否则取最近一次已完成请求的 `decode_tok_s`。
 
+实际读取的 `/metrics` 字段为扁平结构：`live`（`state` / `model` / `phase` /
+`prefill_tok_s_mean` / `tok_s`）、`engine.model`（模型名优先取它，其次
+`live.model`）、`requests[]`（`prompt_tokens` / `reused` / `prompt_ms` /
+`decode_tok_s`，按列表顺序取首个命中）、`hardware.gpus[]`（`util` / `temp`，
+取第一块 GPU）。
+
 ## 功能
 
 - 置顶开关、鼠标拖动，窗口位置与置顶状态持久化
-- Wayland 会话下自动改用 Xwayland（`GDK_BACKEND=x11`），恢复拖动与置顶
-- 随系统自启（`/etc/xdg/autostart/basalt-hud.desktop`）
+- 卡片齿轮图标 / 右键卡片：弹出统一面板（快捷动作与设置同处一块浮层，卡片原位不动）
+- 面板内容：置顶、重置位置、服务地址、字体大小（10–28 pt，卡片同步缩放）、深色 / 浅色皮肤、恢复默认、退出，改动即时生效
+- 随系统自启（各平台配置见下文）
+- 单实例锁，防止多开重叠
 
 ## 构建
 
-依赖系统自带的 GTK3、cairo、pango：
+依赖 Rust 工具链（rustc 1.75+）：
 
 ```sh
-make            # 编译出 basalt-hud
-sudo make install   # 安装到 /usr/local/bin
+cargo build --release    # 编译出 target/release/basalt-monitor（Windows 下为 .exe）
+cargo install --path .   # 安装到 ~/.cargo/bin
 ```
 
-## 打包 deb
+Release 构建已开启 `opt-level = "z"`、LTO、`strip`，产物体积约 4 MB。
 
-```sh
-./build-deb.sh
+### Windows 安装包
+
+用 NSIS 脚本 `packaging/nsis-installer.nsi` 生成 setup.exe（按用户安装、免管理员）：
+
+```powershell
+makensis packaging\nsis-installer.nsi   # 产物: dist\BasaltMonitor-<版本>-setup.exe
 ```
 
 ## 使用
 
 ```sh
-basalt-hud              # 启动
-basalt-hud --reset      # 清除保存的窗口位置与置顶状态
-basalt-hud --version    # 打印版本号
+basalt-monitor              # 启动
+basalt-monitor --reset      # 清除保存的窗口位置与置顶状态
+basalt-monitor --version    # 打印版本号
 ```
 
-详见 `man basalt-hud`。
+配置文件（窗口位置、置顶状态、服务地址、字体大小、皮肤；单实例锁文件同目录）：
+
+- Windows：`%APPDATA%\basalt-monitor.json`
+- Linux：`~/.config/basalt-monitor.json`
+- macOS：`~/Library/Application Support/basalt-monitor.json`
+
+运行日志（启动、配置写入、字体调整、轮询失败、退出、panic）在配置目录的子目录下：
+`<配置目录>/basalt-monitor/basalt-monitor.log`，超过 1 MiB 轮转为 `.log.old`。
+
+## 随系统自启
+
+### Linux
+
+将 `packaging/basalt-monitor.desktop` 复制到 `~/.config/autostart/`：
+
+```sh
+mkdir -p ~/.config/autostart
+cp packaging/basalt-monitor.desktop ~/.config/autostart/
+```
+
+### Windows
+
+运行 `packaging/install-autostart.ps1`（以当前用户权限）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\install-autostart.ps1
+```
+
+或手动在「任务计划程序」里添加登录时触发任务，指向 `basalt-monitor.exe`。
+
+### macOS
+
+将 `packaging/com.basalt.monitor.plist` 复制到 `~/Library/LaunchAgents/` 并加载：
+
+```sh
+cp packaging/com.basalt.monitor.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/com.basalt.monitor.plist
+```
 
 ## 许可
 
-MIT，见 [copyright](copyright)。
+MIT，见 [LICENSE](LICENSE)。
