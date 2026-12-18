@@ -8,7 +8,7 @@
 ; 卸载时保留用户配置(%APPDATA%\basalt-monitor.json),不清除窗口位置等设置。
 
 !ifndef APP_VERSION
-!define APP_VERSION "2.1.3"
+!define APP_VERSION "2.1.7"
 !endif
 !define APP_NAME  "Basalt Monitor"
 !define APP_EXE   "basalt-monitor.exe"
@@ -31,6 +31,11 @@ VIAddVersionKey "CompanyName"     "${APP_PUB}"
 VIAddVersionKey "FileDescription" "Basalt prefill/decode throughput HUD"
 VIAddVersionKey "LegalCopyright"  "MIT License"
 
+!define MUI_ICON   "..\icon.ico"
+!define MUI_UNICON "..\icon.ico"
+Icon "..\icon.ico"
+UninstallIcon "..\icon.ico"
+
 !include MUI2.nsh
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
@@ -47,6 +52,9 @@ VIAddVersionKey "LegalCopyright"  "MIT License"
 Section "${APP_NAME} ${APP_VERSION}" SecCore
   SectionIn RO
   SetOutPath "$INSTDIR"
+  ; 升级体验：先静默结束正在运行的实例，避免安装文件被占用
+  nsExec::Exec 'taskkill /F /IM basalt-monitor.exe'
+  Sleep 600
   File "..\target\release\${APP_EXE}"
   File "..\LICENSE"
 

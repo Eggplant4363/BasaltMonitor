@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.3";
+const VERSION: &str = "2.1.7";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -555,6 +555,7 @@ struct Config {
     port: u16,
     font_size: f32,
     light: bool,
+    autostart: bool,
 }
 
 impl Default for Config {
@@ -567,9 +568,32 @@ impl Default for Config {
             port: DEFAULT_PORT,
             font_size: BASE_FONT,
             light: false,
+            autostart: false,
         }
     }
 }
+
+/// Keep the HKCU Run key in sync with the configured autostart preference.
+#[cfg(windows)]
+fn apply_autostart(enabled: bool) {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
+    use winreg::RegKey;
+    let path = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    if let Ok(key) =
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(path, KEY_READ | KEY_SET_VALUE)
+    {
+        if enabled {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = key.set_value("BasaltMonitor", &format!("\"{}\"", exe.display()));
+            }
+        } else {
+            let _ = key.delete_value("BasaltMonitor");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_autostart(_enabled: bool) {}
 
 fn state_path() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("basalt-monitor.json"))
@@ -678,14 +702,14 @@ fn palette(light: bool) -> Palette {
             track: Color32::from_rgb(226, 232, 240),
             text: Color32::from_rgb(24, 28, 34),
             muted: Color32::from_rgb(95, 104, 116),
-            subtle: Color32::from_rgb(142, 150, 162),
+            subtle: Color32::from_rgb(105, 112, 122),
             accent: Color32::from_rgb(37, 99, 235),
             accent_hover: Color32::from_rgb(29, 78, 216),
             on_accent: Color32::from_rgb(255, 255, 255),
             read: Color32::from_rgb(37, 99, 235),
-            gen: Color32::from_rgb(22, 163, 74),
+            gen: Color32::from_rgb(22, 128, 61),
             off: Color32::from_rgb(220, 38, 38),
-            rate_idle: Color32::from_rgb(148, 156, 168),
+            rate_idle: Color32::from_rgb(100, 107, 117),
             idle_dot: Color32::from_rgb(190, 196, 205),
             menu_bg: Color32::from_rgb(255, 255, 255),
             menu_border: Color32::from_rgb(224, 228, 235),
@@ -702,14 +726,14 @@ fn palette(light: bool) -> Palette {
             track: Color32::from_rgb(43, 51, 62),
             text: Color32::from_rgb(230, 234, 240),
             muted: Color32::from_rgb(154, 164, 178),
-            subtle: Color32::from_rgb(108, 118, 132),
+            subtle: Color32::from_rgb(128, 137, 151),
             accent: Color32::from_rgb(96, 165, 250),
             accent_hover: Color32::from_rgb(125, 183, 255),
             on_accent: Color32::from_rgb(8, 15, 28),
             read: Color32::from_rgb(96, 165, 250),
             gen: Color32::from_rgb(63, 185, 80),
             off: Color32::from_rgb(248, 113, 113),
-            rate_idle: Color32::from_rgb(100, 110, 124),
+            rate_idle: Color32::from_rgb(125, 134, 148),
             idle_dot: Color32::from_rgb(75, 85, 99),
             menu_bg: Color32::from_rgb(26, 31, 38),
             menu_border: Color32::from_rgb(48, 56, 68),
@@ -840,8 +864,18 @@ fn card_height(off: bool, s: &Summary, k: f32) -> f32 {
 /// place so the window size and the painting code cannot drift.
 fn panel_height(k: f32) -> f32 {
     let sep_h = 2.0 * SPACE_XS * k + 1.0;
-    2.0 * MENU_ROW_H * k + 3.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
+    2.0 * MENU_ROW_H * k + 4.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
         + 2.0 * SPACE_S * k
+}
+
+/// Vertical band of settings row `i` (0-based) inside the group box. Single
+/// source of truth for row positions: every row rect derives from this so a
+/// future row count change cannot leave a stale `bottom()` anchor behind.
+fn settings_row_rect(group_rect: Rect, i: usize, row_h: f32) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(group_rect.left(), group_rect.top() + i as f32 * row_h),
+        Pos2::new(group_rect.right(), group_rect.top() + (i as f32 + 1.0) * row_h),
+    )
 }
 
 /// Unified panel width: one surface, no submenu column.
@@ -1119,7 +1153,145 @@ fn setup_fonts(cc: &eframe::CreationContext<'_>) {
 
 // ------------------------------------------------------------------ App
 
+/// Actions relayed from the Windows tray icon to the egui update loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrayAction {
+    OpenPanel,
+    ToggleVisible,
+    Exit,
+}
+
+/// Windows-only system tray (notification area) plumbing: icon add/remove,
+/// right-click menu, and the extended-style flip that keeps the HUD window
+/// out of the taskbar. All FFI lives here so the egui side stays clean.
+#[cfg(windows)]
+mod win_tray {
+    use std::sync::mpsc::Sender;
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CallWindowProcW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetCursorPos,
+        GetWindowLongPtrW, GWL_EXSTYLE, GWLP_WNDPROC, HMENU, LoadIconW,
+        MF_STRING, SetWindowLongPtrW, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, TrackPopupMenu, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
+        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW, WNDPROC,
+    };
+
+    use crate::TrayAction;
+
+    const WM_TRAY: u32 = WM_APP + 1;
+    const MENU_OPEN: usize = 1;
+    const MENU_TOGGLE: usize = 2;
+    const MENU_EXIT: usize = 3;
+
+    type FnPtr = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+    static mut ORIG_PROC: Option<FnPtr> = None;
+    static mut TX: Option<Sender<TrayAction>> = None;
+    static mut NID: Option<NOTIFYICONDATAW> = None;
+
+    fn send(action: TrayAction) {
+        unsafe {
+            if let Some(tx) = TX.as_ref() {
+                let _ = tx.send(action);
+            }
+        }
+    }
+
+    unsafe fn show_menu(hwnd: HWND) {
+        let menu: HMENU = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let open: Vec<u16> = "打开设置\0".encode_utf16().collect();
+        let toggle: Vec<u16> = "显示/隐藏悬浮窗\0".encode_utf16().collect();
+        let exit: Vec<u16> = "退出\0".encode_utf16().collect();
+        AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
+        AppendMenuW(menu, MF_STRING, MENU_TOGGLE, toggle.as_ptr());
+        AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+        DestroyMenu(menu);
+    }
+
+    unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_TRAY if lp as u32 == WM_RBUTTONUP => show_menu(hwnd),
+            WM_TRAY if lp as u32 == WM_LBUTTONDBLCLK => send(TrayAction::OpenPanel),
+            WM_COMMAND => match wp & 0xFFFF {
+                MENU_OPEN => send(TrayAction::OpenPanel),
+                MENU_TOGGLE => send(TrayAction::ToggleVisible),
+                MENU_EXIT => send(TrayAction::Exit),
+                _ => {}
+            },
+            WM_CLOSE => remove(),
+            _ => {}
+        }
+        match ORIG_PROC {
+            Some(orig) => CallWindowProcW(Some(orig), hwnd, msg, wp, lp),
+            None => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    /// Add the tray icon and subclass the window proc so tray messages land.
+    pub unsafe fn install(hwnd: HWND, tx: Sender<TrayAction>) {
+        TX = Some(tx);
+        // Icon id 1 is the group icon winres embeds from icon.ico.
+        let icon = LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as *const u16);
+        let tip: Vec<u16> = "Basalt Monitor\0".encode_utf16().collect();
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = icon;
+        for (i, &ch) in tip.iter().enumerate().take(128) {
+            nid.szTip[i] = ch;
+        }
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        NID = Some(nid);
+        let orig: isize = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        ORIG_PROC = Some(std::mem::transmute::<isize, FnPtr>(orig));
+        let proc: isize = std::mem::transmute::<FnPtr, isize>(tray_proc);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc);
+    }
+
+    pub unsafe fn remove() {
+        if let Some(nid) = NID.as_ref() {
+            Shell_NotifyIconW(NIM_DELETE, nid);
+        }
+    }
+
+    /// WS_EX_TOOLWINDOW on, WS_EX_APPWINDOW off: the window keeps working but
+    /// the taskbar drops its button.
+    pub unsafe fn hide_from_taskbar(hwnd: HWND) {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let ex = (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 struct App {
+    /// Receiver for tray icon actions; always None on non-Windows.
+    tray_rx: Option<std::sync::mpsc::Receiver<TrayAction>>,
+    /// HUD hidden via the tray menu (taskbar button is gone).
+    hud_hidden: bool,
     summary: Arc<Mutex<Summary>>,
     server: Arc<Mutex<ServerCfg>>,
     cfg: Config,
@@ -1185,6 +1357,8 @@ impl App {
         let port_text = cfg.port.to_string();
         let k_apply = cfg.font_size / BASE_FONT;
         Self {
+            tray_rx: None,
+            hud_hidden: false,
             summary,
             server,
             cfg,
@@ -1413,6 +1587,11 @@ impl App {
         paint_pushpin(ui.painter(), Pos2::new(pin_cx, center_y), k, pin_color);
         let gear_color = if self.panel_open { p.accent } else { p.subtle };
         paint_gear(ui.painter(), Pos2::new(gear_cx, center_y), k, gear_color);
+        // Icon-only controls carry hover text so the glyphs are not the sole label.
+        ui.interact(pin_zone, ui.id().with("pin_tip"), egui::Sense::hover())
+            .on_hover_text("置顶 / 取消置顶");
+        ui.interact(gear_zone, ui.id().with("gear_tip"), egui::Sense::hover())
+            .on_hover_text("设置 (F2)");
 
         // Click on pin zone toggles pin; click on gear opens the panel.
         if top_resp.clicked() {
@@ -1622,7 +1801,7 @@ impl App {
         // --- Grouped settings rows: address / font / skin ---
         let group_rect = Rect::from_min_max(
             Pos2::new(origin.x + pad + SPACE_S * k, y),
-            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 3.0 * row_h),
+            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 4.0 * row_h),
         );
         ui.painter().rect(
             group_rect,
@@ -1630,7 +1809,7 @@ impl App {
             p.surface,
             Stroke::new(1.0_f32, p.hairline),
         );
-        for i in 1..3 {
+        for i in 1..4 {
             sep(
                 ui,
                 group_rect.left() + SPACE_M * k,
@@ -1645,10 +1824,7 @@ impl App {
 
         // Row 1: server address. Host and port are two fields sharing one row.
         {
-            let row = Rect::from_min_max(
-                group_rect.left_top(),
-                Pos2::new(group_rect.right(), group_rect.top() + row_h),
-            );
+            let row = settings_row_rect(group_rect, 0, row_h);
             let mut row_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("panel_addr_row")
@@ -1707,10 +1883,7 @@ impl App {
 
         // Row 2: font size. Slider and readout share the control column.
         {
-            let row = Rect::from_min_max(
-                Pos2::new(group_rect.left(), group_rect.top() + row_h),
-                Pos2::new(group_rect.right(), group_rect.top() + 2.0 * row_h),
-            );
+            let row = settings_row_rect(group_rect, 1, row_h);
             let mut row_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("panel_font_row")
@@ -1777,10 +1950,7 @@ impl App {
 
         // Row 3: skin. A pill track with an accent-filled selected segment.
         {
-            let row = Rect::from_min_max(
-                Pos2::new(group_rect.left(), group_rect.top() + 2.0 * row_h),
-                Pos2::new(group_rect.right(), group_rect.bottom()),
-            );
+            let row = settings_row_rect(group_rect, 2, row_h);
             let mut row_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("panel_skin_row")
@@ -1836,7 +2006,66 @@ impl App {
                 }
             }
         }
-        y += 3.0 * row_h;
+        // Row 4: autostart at login. Switch plus state word in the control
+        // column; clicking the zone flips the preference and the Run key.
+        {
+            let row = settings_row_rect(group_rect, 3, row_h);
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("panel_autostart_row")
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing = Vec2::new(SPACE_S * k, 0.0);
+            row_ui.add_space(SPACE_M * k);
+            let (label_rect, _) =
+                row_ui.allocate_exact_size(Vec2::new(label_w, control_h), egui::Sense::hover());
+            row_ui.painter().text(
+                label_rect.left_center(),
+                Align2::LEFT_CENTER,
+                "开机启动",
+                TextStyle::Body.resolve(row_ui.style()),
+                p.muted,
+            );
+            let sw_w = 40.0 * k;
+            let sw_h = 20.0 * k;
+            let (zone_rect, zone_resp) = row_ui.allocate_exact_size(
+                Vec2::new(sw_w, control_h),
+                egui::Sense::click(),
+            );
+            if zone_resp.clicked() {
+                self.cfg.autostart = !self.cfg.autostart;
+                apply_autostart(self.cfg.autostart);
+                dirty = true;
+            }
+            let cy = zone_rect.center().y;
+            let track = Rect::from_min_max(
+                Pos2::new(zone_rect.left(), cy - sw_h / 2.0),
+                Pos2::new(zone_rect.left() + sw_w, cy + sw_h / 2.0),
+            );
+            let hovered = zone_resp.hovered();
+            let (mut track_c, knob_c) = if self.cfg.autostart {
+                (p.accent, p.on_accent)
+            } else {
+                (p.track, p.muted)
+            };
+            if hovered {
+                track_c = if self.cfg.autostart {
+                    p.accent_hover
+                } else {
+                    p.surface_hi
+                };
+            }
+            row_ui.painter().rect_filled(track, egui::Rounding::same(sw_h / 2.0), track_c);
+            let knob_r = sw_h / 2.0 - 2.0 * k;
+            let knob_x = if self.cfg.autostart {
+                track.right() - sw_h / 2.0
+            } else {
+                track.left() + sw_h / 2.0
+            };
+            row_ui.painter().circle_filled(Pos2::new(knob_x, cy), knob_r, knob_c);
+        }
+        y += 4.0 * row_h;
         sep(ui, origin.x + pad, origin.x + w - pad, y + SPACE_XS * k + 0.5);
         y += sep_h;
 
@@ -1895,6 +2124,10 @@ impl App {
             dirty = true;
         }
         if exit.clicked() {
+            #[cfg(windows)]
+            unsafe {
+                win_tray::remove();
+            }
             log::info("exit (panel)");
             save_config(&self.cfg);
             self.close_panel(ctx);
@@ -1947,6 +2180,67 @@ impl App {
     }
 }
 
+impl App {
+    /// First update frame installs the tray icon and drops the taskbar entry.
+    #[cfg(windows)]
+    fn ensure_tray(&mut self, frame: &eframe::Frame) {
+        use raw_window_handle::HasWindowHandle as _;
+        if self.tray_rx.is_some() {
+            return;
+        }
+        let handle = match frame.window_handle().expect("window handle").as_raw() {
+            raw_window_handle::RawWindowHandle::Win32(w) => w.hwnd.get() as isize as windows_sys::Win32::Foundation::HWND,
+            _ => panic!("tray: expected a windows window handle"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        unsafe {
+            win_tray::install(handle, tx);
+            win_tray::hide_from_taskbar(handle);
+        }
+        self.tray_rx = Some(rx);
+        log::info("tray installed, taskbar entry hidden");
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let rx = match self.tray_rx.take() {
+            Some(rx) => rx,
+            None => return,
+        };
+        while let Ok(action) = rx.try_recv() {
+            match action {
+                TrayAction::OpenPanel => {
+                    let outer_min = ctx
+                        .input(|i| i.viewport().outer_rect.map(|r| r.min))
+                        .unwrap_or(Pos2::new(self.cfg.x, self.cfg.y));
+                    let anchor = outer_min.to_vec2()
+                        + Vec2::new(16.0 * self.scale(), 40.0 * self.scale());
+                    log::info("panel opened (tray)");
+                    self.open_panel(ctx, anchor);
+                }
+                TrayAction::ToggleVisible => {
+                    self.hud_hidden = !self.hud_hidden;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hud_hidden));
+                    ctx.request_repaint();
+                    log::info(&format!(
+                        "hud visibility toggled (tray): hidden={}",
+                        self.hud_hidden
+                    ));
+                }
+                TrayAction::Exit => {
+                    #[cfg(windows)]
+                    unsafe {
+                        win_tray::remove();
+                    }
+                    log::info("exit (tray)");
+                    save_config(&self.cfg);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        self.tray_rx = Some(rx);
+    }
+}
+
 impl eframe::App for App {
     // The settings view shares one transparent window with the card: every
     // pixel outside the painted surfaces must fall through to the desktop.
@@ -1954,6 +2248,9 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.ensure_tray(_frame);
+        self.poll_tray(ctx);
         let s = self.summary.lock().unwrap().clone();
         // Watchdog: if the poller thread stops storing values the card would
         // silently freeze on stale metrics; warn (throttled) and keep the UI
@@ -2180,9 +2477,28 @@ impl eframe::App for App {
             if self.panel_open {
                 self.close_panel(ctx);
             } else {
+                #[cfg(windows)]
+                unsafe {
+                    win_tray::remove();
+                }
                 log::info("exit (escape)");
                 save_config(&self.cfg);
                 ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+
+        // --- Keyboard: F2 toggles the settings panel. ---
+        if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
+            if self.panel_open {
+                self.close_panel(ctx);
+            } else {
+                let outer_min = ctx
+                    .input(|i| i.viewport().outer_rect.map(|r| r.min))
+                    .unwrap_or(Pos2::new(self.cfg.x, self.cfg.y));
+                let anchor =
+                    outer_min.to_vec2() + Vec2::new(16.0 * self.scale(), 40.0 * self.scale());
+                log::info("panel opened (f2)");
+                self.open_panel(ctx, anchor);
             }
         }
     }
@@ -2342,6 +2658,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let cfg = load_config();
+    apply_autostart(cfg.autostart);
     let open_settings = args.iter().any(|a| a == "--settings");
     log::info(&format!(
         "start v{} font={:.1} host={}:{} pinned={} light={}",
@@ -2362,7 +2679,11 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_always_on_top()
         .with_app_id("basalt-monitor")
-        .with_inner_size([CARD_W, CARD_H]);
+        .with_inner_size([CARD_W, CARD_H])
+        .with_icon(std::sync::Arc::new(
+            eframe::icon_data::from_png_bytes(include_bytes!("../icon.png"))
+                .unwrap_or_default(),
+        ));
     viewport.transparent = Some(true);
     if cfg.x >= 0.0 && cfg.y >= 0.0 {
         viewport = viewport.with_position([cfg.x, cfg.y]);
@@ -2537,9 +2858,11 @@ mod tests {
             port: 9,
             font_size: 18.3,
             light: true,
+            autostart: true,
         };
         let s = serde_json::to_string(&c).unwrap();
         let back = parse_config(&s).unwrap();
+        assert!(back.autostart);
         assert_eq!(back.font_size, 18.3);
         assert!(!back.pinned && back.light);
     }
@@ -2637,16 +2960,69 @@ mod tests {
 
     #[test]
     fn panel_dimensions_follow_shared_metrics() {
-        // Two action rows + three settings rows + footer + two separators
+        // Two action rows + four settings rows + footer + two separators
         // + top/bottom padding, all from the shared scale table.
         let expected_h = 2.0 * MENU_ROW_H
-            + 3.0 * SETTINGS_ROW_H
+            + 4.0 * SETTINGS_ROW_H
             + 32.0
             + 2.0 * (2.0 * SPACE_XS + 1.0)
             + 2.0 * SPACE_S;
         assert!((panel_height(1.0) - expected_h).abs() < 1e-4);
         assert_eq!(panel_width(1.0), PANEL_W);
         assert!(panel_height(1.5) > panel_height(1.0));
+    }
+
+    #[test]
+    fn config_roundtrips_autostart() {
+        let with = r#"{"x":0.0,"y":0.0,"pinned":true,"host":"h","port":1,"font_size":14.0,"light":false,"autostart":true}"#;
+        let c = parse_config(with).expect("parse");
+        assert!(c.autostart);
+        let back = serde_json::to_string(&c).unwrap();
+        assert!(parse_config(&back).expect("roundtrip").autostart);
+        let without = r#"{"x":0.0,"y":0.0,"pinned":true,"host":"h","port":1,"font_size":14.0,"light":false}"#;
+        assert!(!parse_config(without).expect("old config").autostart);
+    }
+
+    #[test]
+    fn palette_text_contrast_meets_wcag_aa() {
+        fn lin(c: u8) -> f64 {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn lum(c: Color32) -> f64 {
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        fn ratio(a: Color32, b: Color32) -> f64 {
+            let (la, lb) = (lum(a), lum(b));
+            if la < lb {
+                (lb + 0.05) / (la + 0.05)
+            } else {
+                (la + 0.05) / (lb + 0.05)
+            }
+        }
+        // WCAG AA guidance from the accessibility reference: 4.5:1 at <=17 pt.
+        for light in [false, true] {
+            let p = palette(light);
+            let pairs = [
+                (p.text, p.card_bg),
+                (p.muted, p.card_bg),
+                (p.subtle, p.card_bg),
+                (p.subtle, p.surface),
+                (p.rate_idle, p.card_bg),
+                (p.gen, p.card_bg),
+                (p.off, p.card_bg),
+                (p.accent, p.card_bg),
+                (p.on_accent, p.accent),
+            ];
+            for (fg, bg) in pairs {
+                let r = ratio(fg, bg);
+                assert!(r >= 4.5, "light={light} ratio={r:.2}");
+            }
+        }
     }
 
     #[cfg(windows)]
