@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.11";
+const VERSION: &str = "2.1.12";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -545,6 +545,30 @@ fn summarize(m: &Metrics) -> Summary {
 /// Everything we persist between runs: window position, pin state, server
 /// target, font size and skin. `#[serde(default)]` keeps older config files
 /// (which only had x/y/pinned) loadable.
+/// Bundled CJK font weight; each weight ships as its own subset ttf.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Weight {
+    Regular,
+    Medium,
+    Bold,
+}
+
+impl Weight {
+    fn name(self) -> &'static str {
+        match self {
+            Weight::Regular => "Regular",
+            Weight::Medium => "Medium",
+            Weight::Bold => "Bold",
+        }
+    }
+}
+
+impl Default for Weight {
+    fn default() -> Self {
+        Weight::Medium
+    }
+}
+
 /// Skin selection: explicit dark/light, or follow the Windows theme.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum SkinMode {
@@ -590,6 +614,8 @@ struct Config {
     font_size: f32,
     #[serde(default)]
     skin: SkinMode,
+    #[serde(default)]
+    weight: Weight,
     autostart: bool,
 }
 
@@ -603,6 +629,7 @@ impl Default for Config {
             port: DEFAULT_PORT,
             font_size: BASE_FONT,
             skin: SkinMode::default(),
+            weight: Weight::default(),
             autostart: false,
         }
     }
@@ -906,7 +933,7 @@ fn card_height(off: bool, s: &Summary, k: f32) -> f32 {
 /// place so the window size and the painting code cannot drift.
 fn panel_height(k: f32) -> f32 {
     let sep_h = 2.0 * SPACE_XS * k + 1.0;
-    2.0 * MENU_ROW_H * k + 4.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
+    2.0 * MENU_ROW_H * k + 5.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
         + 2.0 * SPACE_S * k
 }
 
@@ -1176,21 +1203,37 @@ fn fmt_rate(v: f64, have: bool) -> String {
 /// subset of Noto Sans SC (SIL OFL 1.1) covering the characters used by
 /// the UI. Inserted after Ubuntu-Light in the Proportional family, so
 /// Latin text still uses Ubuntu and only CJK glyphs fall back to it.
-fn setup_fonts(cc: &eframe::CreationContext<'_>) {
+fn setup_fonts(ctx: &egui::Context, weight: Weight) {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "NotoSansSC".to_owned(),
-        egui::FontData::from_static(include_bytes!("../fonts/noto-sc.ttf")),
-    );
+    const WEIGHTS: [(&str, &[u8]); 3] = [
+        ("Regular", include_bytes!("../fonts/noto-sc-400.ttf")),
+        ("Medium", include_bytes!("../fonts/noto-sc-500.ttf")),
+        ("Bold", include_bytes!("../fonts/noto-sc-700.ttf")),
+    ];
+    for (tag, bytes) in WEIGHTS {
+        fonts.font_data.insert(
+            format!("NotoSansSC-{tag}"),
+            egui::FontData::from_static(bytes),
+        );
+    }
     if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
         let insert_at = prop
             .iter()
             .position(|name| name == "Ubuntu-Light")
             .map(|i| i + 1)
             .unwrap_or(prop.len());
-        prop.insert(insert_at, "NotoSansSC".to_owned());
+        // Selected weight first so its CJK glyphs win the fallback chain.
+        let selected = format!("NotoSansSC-{}", weight.name());
+        let mut chain = vec![selected.clone()];
+        chain.extend(
+            WEIGHTS
+                .iter()
+                .map(|(tag, _)| format!("NotoSansSC-{tag}"))
+                .filter(|name| *name != selected),
+        );
+        prop.splice(insert_at..insert_at, chain);
     }
-    cc.egui_ctx.set_fonts(fonts);
+    ctx.set_fonts(fonts);
 }
 
 // ------------------------------------------------------------------ App
@@ -1417,7 +1460,7 @@ impl App {
         cfg: Config,
         open_settings: bool,
     ) -> Self {
-        setup_fonts(cc);
+        setup_fonts(&cc.egui_ctx, cfg.weight);
         let base_style = (*cc.egui_ctx.style()).clone();
         let port_text = cfg.port.to_string();
         let k_apply = cfg.font_size / BASE_FONT;
@@ -1869,7 +1912,7 @@ impl App {
         // --- Grouped settings rows: address / font / skin ---
         let group_rect = Rect::from_min_max(
             Pos2::new(origin.x + pad + SPACE_S * k, y),
-            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 4.0 * row_h),
+            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 5.0 * row_h),
         );
         ui.painter().rect(
             group_rect,
@@ -1877,7 +1920,7 @@ impl App {
             p.surface,
             Stroke::new(1.0_f32, p.hairline),
         );
-        for i in 1..4 {
+        for i in 1..5 {
             sep(
                 ui,
                 group_rect.left() + SPACE_M * k,
@@ -2016,9 +2059,73 @@ impl App {
             );
         }
 
-        // Row 3: skin. A pill track with an accent-filled selected segment.
+        // Row 3: font weight. Segmented control over the bundled subsets.
         {
             let row = settings_row_rect(group_rect, 2, row_h);
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("panel_weight_row")
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing = Vec2::new(SPACE_S * k, 0.0);
+            row_ui.add_space(SPACE_M * k);
+            let (label_rect, _) =
+                row_ui.allocate_exact_size(Vec2::new(label_w, control_h), egui::Sense::hover());
+            row_ui.painter().text(
+                label_rect.left_center(),
+                Align2::LEFT_CENTER,
+                "字重",
+                TextStyle::Body.resolve(row_ui.style()),
+                p.muted,
+            );
+            let track_h = 32.0 * k;
+            let (track_rect, _) = row_ui
+                .allocate_exact_size(Vec2::new(control_w, track_h), egui::Sense::hover());
+            row_ui
+                .painter()
+                .rect_filled(track_rect, egui::Rounding::same(PILL_R * k), p.track);
+            let inner = track_rect.shrink(2.0 * k);
+            let seg_gap = 2.0 * k;
+            let seg_w = (inner.width() - 2.0 * seg_gap) / 3.0;
+            for (i, (label, mode)) in [
+                ("常规", Weight::Regular),
+                ("中等", Weight::Medium),
+                ("加粗", Weight::Bold),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rect = Rect::from_min_size(
+                    Pos2::new(inner.left() + i as f32 * (seg_w + seg_gap), inner.top()),
+                    Vec2::new(seg_w, inner.height()),
+                );
+                let selected = self.cfg.weight == mode;
+                let (fill, hover, text_color) = if selected {
+                    (p.accent, p.accent_hover, p.on_accent)
+                } else {
+                    (Color32::TRANSPARENT, p.surface_hi, p.muted)
+                };
+                let resp = pill_button(
+                    &mut row_ui,
+                    rect,
+                    label,
+                    fill,
+                    hover,
+                    text_color,
+                    PILL_R * k,
+                    ("panel_weight_seg", i),
+                );
+                if resp.clicked() && !selected {
+                    self.cfg.weight = mode;
+                    setup_fonts(ctx, mode);
+                    dirty = true;
+                }
+            }
+        }
+        // Row 4: skin. A pill track with an accent-filled selected segment.
+        {
+            let row = settings_row_rect(group_rect, 3, row_h);
             let mut row_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("panel_skin_row")
@@ -2079,10 +2186,10 @@ impl App {
                 }
             }
         }
-        // Row 4: autostart at login. Switch plus state word in the control
+        // Row 5: autostart at login. Switch plus state word in the control
         // column; clicking the zone flips the preference and the Run key.
         {
-            let row = settings_row_rect(group_rect, 3, row_h);
+            let row = settings_row_rect(group_rect, 4, row_h);
             let mut row_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("panel_autostart_row")
@@ -2138,7 +2245,7 @@ impl App {
             };
             row_ui.painter().circle_filled(Pos2::new(knob_x, cy), knob_r, knob_c);
         }
-        y += 4.0 * row_h;
+        y += 5.0 * row_h;
         sep(ui, origin.x + pad, origin.x + w - pad, y + SPACE_XS * k + 0.5);
         y += sep_h;
 
@@ -2985,6 +3092,7 @@ mod tests {
             port: 9,
             font_size: 18.3,
             skin: SkinMode::Light,
+            weight: Weight::Bold,
             autostart: true,
         };
         let s = serde_json::to_string(&c).unwrap();
@@ -3004,6 +3112,9 @@ mod tests {
         let sys = parse_config(&format!(r#"{},"skin":"System"}}"#, base)).unwrap();
         assert_eq!(sys.skin, SkinMode::System);
         assert_eq!(Config::default().skin, SkinMode::System);
+        assert_eq!(Config::default().weight, Weight::Medium);
+        let bold = parse_config(&format!(r#"{},"weight":"Bold"}}"#, base)).unwrap();
+        assert_eq!(bold.weight, Weight::Bold);
     }
 
     #[test]
@@ -3099,10 +3210,10 @@ mod tests {
 
     #[test]
     fn panel_dimensions_follow_shared_metrics() {
-        // Two action rows + four settings rows + footer + two separators
+        // Two action rows + five settings rows + footer + two separators
         // + top/bottom padding, all from the shared scale table.
         let expected_h = 2.0 * MENU_ROW_H
-            + 4.0 * SETTINGS_ROW_H
+            + 5.0 * SETTINGS_ROW_H
             + 32.0
             + 2.0 * (2.0 * SPACE_XS + 1.0)
             + 2.0 * SPACE_S;
