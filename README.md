@@ -95,3 +95,14 @@ launchctl load ~/Library/LaunchAgents/com.basalt.monitor.plist
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。
+
+
+## Font subset maintenance
+
+fonts/noto-sc.ttf is a ~23 KB subset of Noto Sans SC covering every CJK
+string in src/main.rs. egui renders missing glyphs as tofu, so after adding
+Chinese UI text regenerate the subset:
+
+    python scripts/make_font_subset.py <NotoSansSC-Regular.otf>
+
+(full font: notofonts/noto-cjk, Sans/SubsetOTF/SC).
