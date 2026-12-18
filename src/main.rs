@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.7";
+const VERSION: &str = "2.1.8";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -545,6 +545,40 @@ fn summarize(m: &Metrics) -> Summary {
 /// Everything we persist between runs: window position, pin state, server
 /// target, font size and skin. `#[serde(default)]` keeps older config files
 /// (which only had x/y/pinned) loadable.
+/// Skin selection: explicit dark/light, or follow the Windows theme.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum SkinMode {
+    Dark,
+    Light,
+    System,
+}
+
+impl Default for SkinMode {
+    fn default() -> Self {
+        SkinMode::System
+    }
+}
+
+/// Windows "AppsUseLightTheme" registry flag; None off Windows or on error.
+#[cfg(windows)]
+fn theme_light_registry() -> Option<bool> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            KEY_READ,
+        )
+        .ok()?;
+    let v: u32 = key.get_value("AppsUseLightTheme").ok()?;
+    Some(v == 1)
+}
+
+#[cfg(not(windows))]
+fn theme_light_registry() -> Option<bool> {
+    None
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Config {
@@ -554,7 +588,8 @@ struct Config {
     host: String,
     port: u16,
     font_size: f32,
-    light: bool,
+    #[serde(default)]
+    skin: SkinMode,
     autostart: bool,
 }
 
@@ -567,7 +602,7 @@ impl Default for Config {
             host: DEFAULT_HOST.to_string(),
             port: DEFAULT_PORT,
             font_size: BASE_FONT,
-            light: false,
+            skin: SkinMode::default(),
             autostart: false,
         }
     }
@@ -618,7 +653,14 @@ fn load_config() -> Config {
 /// Pure parse step, split out so tests can feed it text without touching
 /// the real config directory.
 fn parse_config(text: &str) -> Option<Config> {
-    serde_json::from_str::<Config>(text).ok()
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    // Migrate pre-2.1.8 configs that still carry the legacy `light` boolean.
+    if v.get("skin").is_none() {
+        if let Some(light) = v.get("light").and_then(serde_json::Value::as_bool) {
+            v["skin"] = serde_json::json!(if light { "Light" } else { "Dark" });
+        }
+    }
+    serde_json::from_value(v).ok()
 }
 
 fn save_config(cfg: &Config) {
@@ -640,8 +682,8 @@ fn save_config(cfg: &Config) {
                 "-,-".to_string()
             };
             log::info(&format!(
-                "config saved font={:.1} pinned={} light={} {}:{} {}",
-                cfg.font_size, cfg.pinned, cfg.light, cfg.host, cfg.port, pos
+                "config saved font={:.1} pinned={} skin={:?} {}:{} {}",
+                cfg.font_size, cfg.pinned, cfg.skin, cfg.host, cfg.port, pos
             ));
         }
     }
@@ -1158,6 +1200,7 @@ fn setup_fonts(cc: &eframe::CreationContext<'_>) {
 pub enum TrayAction {
     OpenPanel,
     ToggleVisible,
+    ThemeChanged,
     Exit,
 }
 
@@ -1178,7 +1221,7 @@ mod win_tray {
         GetWindowLongPtrW, GWL_EXSTYLE, GWLP_WNDPROC, HMENU, LoadIconW,
         MF_STRING, SetWindowLongPtrW, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_NOZORDER, TrackPopupMenu, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WS_EX_APPWINDOW,
+        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WS_EX_APPWINDOW,
         WS_EX_TOOLWINDOW, WNDPROC,
     };
 
@@ -1230,6 +1273,23 @@ mod win_tray {
                 MENU_EXIT => send(TrayAction::Exit),
                 _ => {}
             },
+            WM_SETTINGCHANGE => {
+                let want: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+                let mut got: Vec<u16> = Vec::with_capacity(32);
+                let ptr = lp as *const u16;
+                if !ptr.is_null() {
+                    for i in 0..32 {
+                        let c = unsafe { *ptr.add(i) };
+                        got.push(c);
+                        if c == 0 {
+                            break;
+                        }
+                    }
+                }
+                if got == want {
+                    send(TrayAction::ThemeChanged);
+                }
+            }
             WM_CLOSE => remove(),
             _ => {}
         }
@@ -1292,6 +1352,10 @@ struct App {
     tray_rx: Option<std::sync::mpsc::Receiver<TrayAction>>,
     /// HUD hidden via the tray menu (taskbar button is gone).
     hud_hidden: bool,
+    /// Cached Windows theme light flag used by SkinMode::System.
+    theme_light: bool,
+    /// Throttle for periodic theme re-reads.
+    last_theme_poll: std::time::Instant,
     summary: Arc<Mutex<Summary>>,
     server: Arc<Mutex<ServerCfg>>,
     cfg: Config,
@@ -1359,6 +1423,8 @@ impl App {
         Self {
             tray_rx: None,
             hud_hidden: false,
+            theme_light: false,
+            last_theme_poll: std::time::Instant::now(),
             summary,
             server,
             cfg,
@@ -1408,6 +1474,7 @@ impl App {
     /// Offsets slightly down-right of the trigger and clamps to the monitor;
     /// freezes the font scale for this open.
     fn open_panel(&mut self, ctx: &egui::Context, anchor_screen: Vec2) {
+        self.refresh_theme(true);
         self.panel_open = true;
         self.panel_opened_at = std::time::Instant::now();
         self.panel_had_focus = false;
@@ -1749,7 +1816,7 @@ impl App {
     /// TextStyle::Body, so menu rows and settings labels never drift apart.
     fn panel_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let k = self.k_apply;
-        let p = palette(self.cfg.light);
+        let p = palette(self.effective_light());
         let pad = SPACE_S * k;
         let item_h = MENU_ROW_H * k;
         let row_h = SETTINGS_ROW_H * k;
@@ -1976,15 +2043,20 @@ impl App {
                 .rect_filled(track_rect, egui::Rounding::same(PILL_R * k), p.track);
             let inner = track_rect.shrink(2.0 * k);
             let seg_gap = 2.0 * k;
-            let seg_w = (inner.width() - seg_gap) / 2.0;
-            for (i, (label, want_light)) in
-                [("深色", false), ("浅色", true)].into_iter().enumerate()
+            let seg_w = (inner.width() - 2.0 * seg_gap) / 3.0;
+            for (i, (label, mode)) in [
+                ("深色", SkinMode::Dark),
+                ("浅色", SkinMode::Light),
+                ("跟随系统", SkinMode::System),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let rect = Rect::from_min_size(
                     Pos2::new(inner.left() + i as f32 * (seg_w + seg_gap), inner.top()),
                     Vec2::new(seg_w, inner.height()),
                 );
-                let selected = self.cfg.light == want_light;
+                let selected = self.cfg.skin == mode;
                 let (fill, hover, text_color) = if selected {
                     (p.accent, p.accent_hover, p.on_accent)
                 } else {
@@ -2001,7 +2073,7 @@ impl App {
                     ("panel_skin_seg", i),
                 );
                 if resp.clicked() && !selected {
-                    self.cfg.light = want_light;
+                    self.cfg.skin = mode;
                     dirty = true;
                 }
             }
@@ -2120,7 +2192,7 @@ impl App {
             self.cfg.port = DEFAULT_PORT;
             self.port_text = DEFAULT_PORT.to_string();
             self.cfg.font_size = BASE_FONT;
-            self.cfg.light = false;
+            self.cfg.skin = SkinMode::default();
             dirty = true;
         }
         if exit.clicked() {
@@ -2217,6 +2289,11 @@ impl App {
                     log::info("panel opened (tray)");
                     self.open_panel(ctx, anchor);
                 }
+                TrayAction::ThemeChanged => {
+                    self.refresh_theme(true);
+                    log::info("system theme changed (tray)");
+                    ctx.request_repaint();
+                }
                 TrayAction::ToggleVisible => {
                     self.hud_hidden = !self.hud_hidden;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hud_hidden));
@@ -2239,6 +2316,29 @@ impl App {
         }
         self.tray_rx = Some(rx);
     }
+
+    /// Re-read the Windows theme flag at most every 2 s (or on demand).
+    fn refresh_theme(&mut self, force: bool) {
+        if !force && self.last_theme_poll.elapsed().as_secs() < 2 {
+            return;
+        }
+        self.last_theme_poll = std::time::Instant::now();
+        if let Some(light) = theme_light_registry() {
+            if light != self.theme_light {
+                self.theme_light = light;
+                log::info(&format!("system theme refresh: light={light}"));
+            }
+        }
+    }
+
+    /// Palette mode actually in effect: explicit choice or cached theme.
+    fn effective_light(&self) -> bool {
+        match self.cfg.skin {
+            SkinMode::Dark => false,
+            SkinMode::Light => true,
+            SkinMode::System => self.theme_light,
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -2251,6 +2351,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.ensure_tray(_frame);
         self.poll_tray(ctx);
+        self.refresh_theme(false);
         let s = self.summary.lock().unwrap().clone();
         // Watchdog: if the poller thread stops storing values the card would
         // silently freeze on stale metrics; warn (throttled) and keep the UI
@@ -2262,7 +2363,7 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let off = s.state == State::Offline;
-        let p = palette(self.cfg.light);
+        let p = palette(self.effective_light());
 
         // --- The card follows the font size and the skin live, except while
         // the unified panel is open: there the scale freezes at the value
@@ -2286,13 +2387,13 @@ impl eframe::App for App {
         // --- Skin and font size style cache: rebuilding an identical style
         // every idle frame made egui re-prepare its texture atlas for
         // nothing. ---
-        let style_key = (k, self.cfg.light);
+        let style_key = (k, self.effective_light());
         if self.applied_style != Some(style_key) {
             let mut style = self.base_style.clone();
             for (_, font) in style.text_styles.iter_mut() {
                 font.size *= k;
             }
-            style.visuals = palette_visuals(&p, k, self.cfg.light);
+            style.visuals = palette_visuals(&p, k, self.effective_light());
             ctx.set_style(style);
             self.applied_style = Some(style_key);
         }
@@ -2661,8 +2762,8 @@ fn main() -> eframe::Result<()> {
     apply_autostart(cfg.autostart);
     let open_settings = args.iter().any(|a| a == "--settings");
     log::info(&format!(
-        "start v{} font={:.1} host={}:{} pinned={} light={}",
-        VERSION, cfg.font_size, cfg.host, cfg.port, cfg.pinned, cfg.light
+        "start v{} font={:.1} host={}:{} pinned={} skin={:?}",
+        VERSION, cfg.font_size, cfg.host, cfg.port, cfg.pinned, cfg.skin
     ));
     let summary = Arc::new(Mutex::new(Summary::default()));
     let server = Arc::new(Mutex::new(ServerCfg {
@@ -2857,14 +2958,26 @@ mod tests {
             host: "h".into(),
             port: 9,
             font_size: 18.3,
-            light: true,
+            skin: SkinMode::Light,
             autostart: true,
         };
         let s = serde_json::to_string(&c).unwrap();
         let back = parse_config(&s).unwrap();
         assert!(back.autostart);
         assert_eq!(back.font_size, 18.3);
-        assert!(!back.pinned && back.light);
+        assert!(!back.pinned && back.skin == SkinMode::Light);
+    }
+
+    #[test]
+    fn config_migrates_legacy_light_bool() {
+        let base = r#"{"x":0.0,"y":0.0,"pinned":true,"host":"h","port":1,"font_size":14.0"#;
+        let dark = parse_config(&format!(r#"{},"light":false}}"#, base)).unwrap();
+        let light = parse_config(&format!(r#"{},"light":true}}"#, base)).unwrap();
+        assert_eq!(dark.skin, SkinMode::Dark);
+        assert_eq!(light.skin, SkinMode::Light);
+        let sys = parse_config(&format!(r#"{},"skin":"System"}}"#, base)).unwrap();
+        assert_eq!(sys.skin, SkinMode::System);
+        assert_eq!(Config::default().skin, SkinMode::System);
     }
 
     #[test]
