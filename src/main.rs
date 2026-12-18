@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.8";
+const VERSION: &str = "2.1.9";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -1315,7 +1315,8 @@ mod win_tray {
         for (i, &ch) in tip.iter().enumerate().take(128) {
             nid.szTip[i] = ch;
         }
-        Shell_NotifyIconW(NIM_ADD, &nid);
+        let added = Shell_NotifyIconW(NIM_ADD, &nid);
+        crate::log::info(&format!("tray NIM_ADD ok={} icon={:p}", added, nid.hIcon));
         NID = Some(nid);
         let orig: isize = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         ORIG_PROC = Some(std::mem::transmute::<isize, FnPtr>(orig));
@@ -2331,6 +2332,29 @@ impl App {
         }
     }
 
+    /// winit can re-apply window styles after our first hide attempt;
+    /// re-assert the extended styles every frame until they stick (one cheap
+    /// API call per frame, converges on the second frame).
+    #[cfg(windows)]
+    fn keep_taskbar_hidden(&mut self, frame: &eframe::Frame) {
+        use raw_window_handle::HasWindowHandle as _;
+        let handle = match frame.window_handle().expect("window handle").as_raw() {
+            raw_window_handle::RawWindowHandle::Win32(w) => {
+                w.hwnd.get() as isize as windows_sys::Win32::Foundation::HWND
+            }
+            _ => return,
+        };
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+            };
+            let ex = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW == 0 || ex & WS_EX_APPWINDOW != 0 {
+                win_tray::hide_from_taskbar(handle);
+            }
+        }
+    }
+
     /// Palette mode actually in effect: explicit choice or cached theme.
     fn effective_light(&self) -> bool {
         match self.cfg.skin {
@@ -2352,6 +2376,8 @@ impl eframe::App for App {
         self.ensure_tray(_frame);
         self.poll_tray(ctx);
         self.refresh_theme(false);
+        #[cfg(windows)]
+        self.keep_taskbar_hidden(_frame);
         let s = self.summary.lock().unwrap().clone();
         // Watchdog: if the poller thread stops storing values the card would
         // silently freeze on stale metrics; warn (throttled) and keep the UI
