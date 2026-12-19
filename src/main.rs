@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.16";
+const VERSION: &str = "2.1.17";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -1255,12 +1255,14 @@ mod taskbar_strip {
     use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
-        FillRect, PS_NULL,
+        BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
+        CreateSolidBrush, DeleteDC, DeleteObject, DIB_RGB_COLORS, Ellipse, EndPaint, FillRect,
+        BI_RGB, PS_NULL, SRCCOPY,
         GetDC, GetTextExtentPoint32W, InvalidateRect, PAINTSTRUCT, ReleaseDC, RoundRect,
         SelectObject, SetBkMode, SetTextColor, TextOutW,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::Graphics::Gdi::BITMAPINFO;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::Shell::{SHAppBarMessage, APPBARDATA};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1405,8 +1407,10 @@ mod taskbar_strip {
     }
 
     unsafe fn make_font(size: i32) -> *mut std::ffi::c_void {
-        let face = w("Microsoft YaHei UI");
-        CreateFontW(size, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr())
+        let face = w("Segoe UI");
+        // Negative height = em size; GDI's positive height includes leading
+        // and rendered ~3 px smaller cap than DirectWrite at the same value.
+        CreateFontW(-size, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr())
     }
 
     unsafe fn seg_width(hdc: *mut std::ffi::c_void, seg: &Seg, scale: f32) -> i32 {
@@ -1446,7 +1450,7 @@ mod taskbar_strip {
         FillRect(hdc, &cr, key_brush);
         DeleteObject(key_brush as *mut _);
         SetBkMode(hdc, 1); // TRANSPARENT
-        let tall = px(scale, CAP_L).min(row_h - px(scale, 4.));
+        let tall = px(scale, CAP_L).min(row_h - px(scale, 6.));
         let y = (row_h - tall) / 2;
         let gap = px(scale, GAP_L);
         let mut x = px(scale, MARGIN_L);
@@ -1492,6 +1496,54 @@ mod taskbar_strip {
         }
     }
 
+    /// Rightmost pixel inside `obs` that matches the capsule background
+    /// (#343537 +/- 10): other tray widgets keep transparent padding inside
+    /// their window rect, so the window right edge overstates the visible
+    /// extent and leaves a wide gap. Falls back to the window right edge.
+    unsafe fn visible_right(screen: *mut std::ffi::c_void, obs: &RECT) -> i32 {
+        let wdt = obs.right - obs.left;
+        let hgt = obs.bottom - obs.top;
+        if wdt <= 0 || hgt <= 0 {
+            return obs.right;
+        }
+        let mem = CreateCompatibleDC(screen);
+        let mut bmi = std::mem::zeroed::<BITMAPINFO>();
+        bmi.bmiHeader.biSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = wdt;
+        bmi.bmiHeader.biHeight = -hgt; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32; // stride = width * 4, indexable as u32
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if dib.is_null() || bits.is_null() {
+            DeleteDC(mem);
+            return obs.right;
+        }
+        let old = SelectObject(mem, dib);
+        BitBlt(mem, 0, 0, wdt, hgt, screen, obs.left, obs.top, SRCCOPY);
+        let px32 = bits as *mut u32;
+        let mut found = obs.right;
+        let mut y = 0;
+        while y < hgt {
+            let mut x = wdt - 1;
+            while x >= 0 {
+                let c = *px32.add(y as usize * wdt as usize + x as usize);
+                let (b, g, r) = ((c & 0xFF) as u32, ((c >> 8) & 0xFF) as u32, ((c >> 16) & 0xFF) as u32);
+                if r.abs_diff(0x34) <= 10 && g.abs_diff(0x35) <= 10 && b.abs_diff(0x37) <= 10 {
+                    found = obs.left + x;
+                    break;
+                }
+                x -= 1;
+            }
+            y += 1;
+        }
+        SelectObject(mem, old);
+        DeleteObject(dib);
+        DeleteDC(mem);
+        found
+    }
+
     unsafe fn reposition(hwnd: HWND, stats: &Stats) {
         let mut abd = std::mem::zeroed::<APPBARDATA>();
         abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
@@ -1522,6 +1574,8 @@ mod taskbar_strip {
         // enumeration cannot see them. Walk the tray child chain every tick and
         // keep clear of any visible widget on the left half of the row; full-width
         // infrastructure windows and center/right clusters are not obstacles.
+        let mut obs = std::mem::zeroed::<RECT>();
+        let mut have_obs = false;
         let mut blocked = r.left;
         let tray_cls = w("Shell_TrayWnd");
         let tray = FindWindowW(tray_cls.as_ptr(), std::ptr::null());
@@ -1540,12 +1594,22 @@ mod taskbar_strip {
                     && cr.right > blocked
                 {
                     blocked = cr.right;
+                    obs = cr;
+                    have_obs = true;
                 }
                 child = GetWindow(child, GW_HWNDNEXT);
             }
         }
-        let left_x = if blocked > r.left {
-            (blocked + 8).min(r.right - strip_w - 8)
+        // Keep one capsule-gap between the visible right edge of the other
+        // widget and my first pill; the transparent padding of its window may
+        // be overlapped freely.
+        let left_x = if have_obs {
+            let screen = GetDC(std::ptr::null_mut());
+            let vis = visible_right(screen, &obs);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            (vis + px(scale, GAP_L) - px(scale, MARGIN_L))
+                .max(r.left)
+                .min(r.right - strip_w - 8)
         } else {
             r.left + 8
         };
