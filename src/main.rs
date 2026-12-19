@@ -1289,6 +1289,13 @@ mod taskbar_strip {
     const GRAY: COLORREF = 0x009E9E9E;
     const RED: COLORREF = 0x004D4DF0;
     const SUBTLE: COLORREF = 0x00AAAAAA;
+    /// Argus taskbar_draw.rs colors(): dark theme dims names to 0.78 and
+    /// units to 0.6 of the run color, alpha-blended over the pill bg.
+    const NAME_WHITE: COLORREF = 0x00C7C7C7;
+    const NAME_CYAN: COLORREF = 0x00BCAE48;
+    const UNIT_CYAN: COLORREF = 0x009D9243;
+    const NAME_PINK: COLORREF = 0x007E58C7;
+    const UNIT_PINK: COLORREF = 0x006E50A5;
     /// Geometry mirrors Argus's taskbar capsules (argus-view-logic
     /// taskbar_layout.rs `capsules`): logical pixels times the DPI scale,
     /// so the strip keeps Argus's proportions at any scaling.
@@ -1354,6 +1361,15 @@ mod taskbar_strip {
         }
     }
 
+    /// Argus taskbar_draw.rs: names at Regular, values at the interface's
+    /// emphasis (Medium, weight 500 on Segoe UI Variable's axis).
+    fn kind_weight(kind: Kind) -> i32 {
+        match kind {
+            Kind::Value => 500,
+            _ => 400,
+        }
+    }
+
     struct Seg {
         dot: Option<COLORREF>,
         pieces: Vec<(COLORREF, String, Kind)>,
@@ -1363,22 +1379,22 @@ mod taskbar_strip {
         vec![
             Seg {
                 dot: Some(stats.status_color),
-                pieces: vec![(WHITE, stats.status.clone(), Kind::Name)],
+                pieces: vec![(NAME_WHITE, stats.status.clone(), Kind::Name)],
             },
             Seg {
                 dot: Some(CYAN),
                 pieces: vec![
-                    (CYAN, "PP".to_string(), Kind::Name),
-                    (WHITE, stats.pp.clone(), Kind::Value),
-                    (SUBTLE, "tok/s".to_string(), Kind::Unit),
+                    (NAME_CYAN, "PP".to_string(), Kind::Name),
+                    (CYAN, stats.pp.clone(), Kind::Value),
+                    (UNIT_CYAN, "tok/s".to_string(), Kind::Unit),
                 ],
             },
             Seg {
                 dot: Some(PINK),
                 pieces: vec![
-                    (PINK, "TG".to_string(), Kind::Name),
-                    (WHITE, stats.tg.clone(), Kind::Value),
-                    (SUBTLE, "tok/s".to_string(), Kind::Unit),
+                    (NAME_PINK, "TG".to_string(), Kind::Name),
+                    (PINK, stats.tg.clone(), Kind::Value),
+                    (UNIT_PINK, "tok/s".to_string(), Kind::Unit),
                 ],
             },
         ]
@@ -1406,11 +1422,11 @@ mod taskbar_strip {
         }
     }
 
-    unsafe fn make_font(size: i32) -> *mut std::ffi::c_void {
-        let face = w("Segoe UI");
+    unsafe fn make_font(size: i32, weight: i32) -> *mut std::ffi::c_void {
+        let face = w("Segoe UI Variable Text");
         // Negative height = em size; GDI's positive height includes leading
         // and rendered ~3 px smaller cap than DirectWrite at the same value.
-        CreateFontW(-size, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr())
+        CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr())
     }
 
     unsafe fn seg_width(hdc: *mut std::ffi::c_void, seg: &Seg, scale: f32) -> i32 {
@@ -1420,7 +1436,7 @@ mod taskbar_strip {
         }
         let mut size = std::mem::zeroed::<SIZE>();
         for (i, (_, text, kind)) in seg.pieces.iter().enumerate() {
-            let font = make_font(kind_size(*kind, scale));
+            let font = make_font(kind_size(*kind, scale), kind_weight(*kind));
             let old_font = SelectObject(hdc, font);
             let tw = w(text);
             GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
@@ -1478,7 +1494,7 @@ mod taskbar_strip {
             }
             for (i, (color, text, kind)) in seg.pieces.iter().enumerate() {
                 let size = kind_size(*kind, scale);
-                let font = make_font(size);
+                let font = make_font(size, kind_weight(*kind));
                 let old_font = SelectObject(hdc, font);
                 SetTextColor(hdc, *color);
                 let tw = w(text);
