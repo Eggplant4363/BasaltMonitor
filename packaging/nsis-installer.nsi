@@ -8,7 +8,7 @@
 ; 卸载时保留用户配置(%APPDATA%\basalt-monitor.json),不清除窗口位置等设置。
 
 !ifndef APP_VERSION
-!define APP_VERSION "2.1.13"
+!define APP_VERSION "2.1.14"
 !endif
 !define APP_NAME  "Basalt Monitor"
 !define APP_EXE   "basalt-monitor.exe"

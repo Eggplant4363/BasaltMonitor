@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.13";
+const VERSION: &str = "2.1.14";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -1252,23 +1252,21 @@ fn setup_fonts(ctx: &egui::Context, weight: Weight) {
 #[cfg(windows)]
 mod taskbar_strip {
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-    use std::time::Instant;
-    use windows_sys::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+    use std::sync::{Arc, Mutex};
+    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect,
         GetDC, GetTextExtentPoint32W, InvalidateRect, PAINTSTRUCT, ReleaseDC, RoundRect,
         SelectObject, SetBkMode, SetTextColor, TextOutW,
     };
-    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFTABLE};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx;
-    use windows_sys::Win32::System::Threading::GetSystemTimes;
     use windows_sys::Win32::UI::Shell::{SHAppBarMessage, APPBARDATA};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
         GetMessageW,
         PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
-        TranslateMessage, KillTimer, MoveWindow, WNDCLASSEXW, HTTRANSPARENT,
+        TranslateMessage, KillTimer, MoveWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WNDCLASSEXW, HTTRANSPARENT,
         LWA_COLORKEY, SW_HIDE, SW_SHOW, WM_DESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         WS_POPUP,
@@ -1283,6 +1281,9 @@ mod taskbar_strip {
     const WHITE: COLORREF = 0x00F0F0F0;
     const GREEN: COLORREF = 0x006AAB66;
     const PINK: COLORREF = 0x009262F0;
+    const GRAY: COLORREF = 0x009E9E9E;
+    const RED: COLORREF = 0x004D4DF0;
+    const SUBTLE: COLORREF = 0x00AAAAAA;
     const MARGIN: i32 = 4;
     const GAP: i32 = 6;
     const PAD_X: i32 = 10;
@@ -1294,27 +1295,22 @@ mod taskbar_strip {
     static SHOWN: AtomicBool = AtomicBool::new(false);
     static STATE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
     static FONT: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+    static SUMMARY: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
     struct Stats {
-        cpu: String,
-        mem: String,
-        down: String,
-        up: String,
-        prev_cpu: Option<(u64, u64, u64)>,
-        prev_net: Option<(u32, u32)>,
-        prev_t: Instant,
+        status: String,
+        status_color: COLORREF,
+        pp: String,
+        tg: String,
     }
 
     impl Stats {
         fn new() -> Self {
             Stats {
-                cpu: String::from("--"),
-                mem: String::from("--"),
-                down: String::from("--"),
-                up: String::from("--"),
-                prev_cpu: None,
-                prev_net: None,
-                prev_t: Instant::now(),
+                status: String::from("--"),
+                status_color: GRAY,
+                pp: String::from("--"),
+                tg: String::from("--"),
             }
         }
     }
@@ -1323,18 +1319,9 @@ mod taskbar_strip {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Bytes/sec -> human rate, matching the taskbar reference style.
-    pub fn fmt_rate(bytes_per_sec: f64) -> String {
-        if bytes_per_sec >= 1024.0 * 1024.0 {
-            format!("{:.1} MB/s", bytes_per_sec / 1024.0 / 1024.0)
-        } else {
-            format!("{} KB/s", (bytes_per_sec / 1024.0).round() as u64)
-        }
-    }
-
-    pub fn spawn(enabled: bool) {
+    pub fn spawn(enabled: bool, summary: Arc<Mutex<crate::Summary>>) {
         ENABLED.store(enabled, Ordering::Relaxed);
-        std::thread::spawn(|| unsafe { run() });
+        std::thread::spawn(move || unsafe { run(summary) });
     }
 
     struct Seg {
@@ -1345,84 +1332,47 @@ mod taskbar_strip {
     unsafe fn segs(stats: &Stats) -> Vec<Seg> {
         vec![
             Seg {
+                dot: Some(stats.status_color),
+                pieces: vec![(WHITE, stats.status.clone())],
+            },
+            Seg {
                 dot: Some(CYAN),
-                pieces: vec![(CYAN, "CPU".to_string()), (CYAN, stats.cpu.clone())],
-            },
-            Seg {
-                dot: Some(PURPLE),
-                pieces: vec![(WHITE, "内存".to_string()), (ORANGE, stats.mem.clone())],
-            },
-            Seg {
-                dot: None,
                 pieces: vec![
-                    (GREEN, "↓".to_string()),
-                    (WHITE, stats.down.clone()),
-                    (PINK, "↑".to_string()),
-                    (WHITE, stats.up.clone()),
+                    (CYAN, "PP".to_string()),
+                    (WHITE, stats.pp.clone()),
+                    (SUBTLE, "tok/s".to_string()),
+                ],
+            },
+            Seg {
+                dot: Some(PINK),
+                pieces: vec![
+                    (PINK, "TG".to_string()),
+                    (WHITE, stats.tg.clone()),
+                    (SUBTLE, "tok/s".to_string()),
                 ],
             },
         ]
     }
 
-    unsafe fn sample(stats: &mut Stats) {
-        // CPU: busy delta between samples.
-        let mut idle = std::mem::zeroed::<FILETIME>();
-        let mut kern = std::mem::zeroed::<FILETIME>();
-        let mut usr = std::mem::zeroed::<FILETIME>();
-        if GetSystemTimes(&mut idle, &mut kern, &mut usr) != 0 {
-            let ft = |f: FILETIME| -> u64 {
-                f.dwLowDateTime as u64 | ((f.dwHighDateTime as u64) << 32)
+    unsafe fn sample(stats: &mut Stats, summary: &Mutex<crate::Summary>) {
+        if let Ok(s) = summary.lock() {
+            stats.status = match s.state {
+                crate::State::Offline => "offline",
+                crate::State::Idle => "idle",
+                crate::State::Reading => "reading",
+                crate::State::Generating => "generating",
+                crate::State::Loading => "loading",
+            }
+            .to_string();
+            stats.status_color = match s.state {
+                crate::State::Generating => GREEN,
+                crate::State::Reading => ORANGE,
+                crate::State::Loading => CYAN,
+                crate::State::Offline => RED,
+                crate::State::Idle => GRAY,
             };
-            let now = (ft(idle), ft(kern), ft(usr));
-            if let Some((pi, pk, pu)) = stats.prev_cpu {
-                let dt = now.0 - pi + (now.1 - pk) + (now.2 - pu);
-                let busy = now.0 - pi;
-                stats.cpu = if dt > 0 {
-                    format!("{}%", ((dt - busy) * 100 / dt.max(1)) as u32)
-                } else {
-                    stats.cpu.clone()
-                };
-            }
-            stats.prev_cpu = Some(now);
-        }
-        // Memory: OS-reported load percent.
-        let mut ms = std::mem::zeroed::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>();
-        ms.dwLength = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
-        if GlobalMemoryStatusEx(&mut ms) != 0 {
-            stats.mem = format!("{}%", ms.dwMemoryLoad);
-        }
-        // Network: octet deltas over the sampling interval, loopback and
-        // tunnel adapters excluded. GetIfTable (not GetIfTable2) because the
-        // mingw import library lacks FreeIfTable2.
-        let mut dwsize = 0u32;
-        if GetIfTable(std::ptr::null_mut(), &mut dwsize, 0) == 0 && dwsize > 0 {
-            let mut buf = vec![0u8; dwsize as usize];
-            if GetIfTable(buf.as_mut_ptr() as *mut _, &mut dwsize, 0) == 0 {
-                let table = &*(buf.as_ptr() as *const MIB_IFTABLE);
-                let rows =
-                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-                let mut inn = 0u32;
-                let mut out = 0u32;
-                for row in rows {
-                    if row.dwType == 24 || row.dwType == 131 {
-                        continue;
-                    }
-                    inn = inn.wrapping_add(row.dwInOctets);
-                    out = out.wrapping_add(row.dwOutOctets);
-                }
-                let now = Instant::now();
-                let dt = now.duration_since(stats.prev_t).as_secs_f64();
-                if let Some((pi, po)) = stats.prev_net {
-                    if dt > 0.0 {
-                        let din = inn.wrapping_sub(pi) as f64 / dt;
-                        let dout = out.wrapping_sub(po) as f64 / dt;
-                        stats.down = fmt_rate(din);
-                        stats.up = fmt_rate(dout);
-                    }
-                }
-                stats.prev_net = Some((inn, out));
-                stats.prev_t = now;
-            }
+            stats.pp = crate::fmt_rate(s.pp, s.pp_live || s.pp > 0.0);
+            stats.tg = crate::fmt_rate(s.tg, s.tg_live || s.tg > 0.0);
         }
     }
 
@@ -1533,6 +1483,16 @@ mod taskbar_strip {
             SHOWN.store(true, Ordering::Relaxed);
         }
         MoveWindow(hwnd, x, y, strip_w, strip_h, 1);
+        // Re-assert topmost: other taskbar overlays may jump above us otherwise.
+        SetWindowPos(
+            hwnd,
+            (-1isize) as HWND,
+            0,
+            0,
+            0,
+            0,
+            (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as u32,
+        );
     }
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1550,7 +1510,8 @@ mod taskbar_strip {
                     SHOWN.store(true, Ordering::Relaxed);
                 }
                 let stats = &mut *(STATE.load(Ordering::Relaxed) as *mut Stats);
-                sample(stats);
+                let summary = &*(SUMMARY.load(Ordering::Relaxed) as *const Mutex<crate::Summary>);
+                sample(stats, summary);
                 reposition(hwnd, stats);
                 InvalidateRect(hwnd, std::ptr::null(), 1);
                 0
@@ -1573,7 +1534,12 @@ mod taskbar_strip {
         }
     }
 
-    unsafe fn run() {
+    unsafe fn run(summary: Arc<Mutex<crate::Summary>>) {
+        // The strip thread starts before the main thread brings up the eframe
+        // windowing stack; a window created that early is never picked up by
+        // the DWM compositor (visible in the window list, absent from screen).
+        // Delaying creation past main-thread init makes it composite reliably.
+        std::thread::sleep(std::time::Duration::from_secs(4));
         let hinst = GetModuleHandleW(std::ptr::null());
         let cname = w("BasaltTaskbarStrip");
         let mut wc = std::mem::zeroed::<WNDCLASSEXW>();
@@ -1615,6 +1581,7 @@ mod taskbar_strip {
         let mut msg = std::mem::zeroed::<windows_sys::Win32::UI::WindowsAndMessaging::MSG>();
         let stats = Box::new(Stats::new());
         STATE.store(Box::into_raw(stats) as *mut (), Ordering::Relaxed);
+        SUMMARY.store(Arc::into_raw(summary) as *mut (), Ordering::Relaxed);
         SetTimer(hwnd, 1, 1000, None);
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&mut msg);
@@ -3344,14 +3311,14 @@ fn main() -> eframe::Result<()> {
 
     let cfg = load_config();
     apply_autostart(cfg.autostart);
-    #[cfg(windows)]
-    taskbar_strip::spawn(cfg.taskbar_stats);
     let open_settings = args.iter().any(|a| a == "--settings");
     log::info(&format!(
         "start v{} font={:.1} host={}:{} pinned={} skin={:?}",
         VERSION, cfg.font_size, cfg.host, cfg.port, cfg.pinned, cfg.skin
     ));
     let summary = Arc::new(Mutex::new(Summary::default()));
+    #[cfg(windows)]
+    taskbar_strip::spawn(cfg.taskbar_stats, summary.clone());
     let server = Arc::new(Mutex::new(ServerCfg {
         host: cfg.host.clone(),
         port: cfg.port,
