@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.12";
+const VERSION: &str = "2.1.13";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -616,7 +616,13 @@ struct Config {
     skin: SkinMode,
     #[serde(default)]
     weight: Weight,
+    #[serde(default = "default_taskbar_stats")]
+    taskbar_stats: bool,
     autostart: bool,
+}
+
+fn default_taskbar_stats() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -630,6 +636,7 @@ impl Default for Config {
             font_size: BASE_FONT,
             skin: SkinMode::default(),
             weight: Weight::default(),
+            taskbar_stats: true,
             autostart: false,
         }
     }
@@ -933,7 +940,7 @@ fn card_height(off: bool, s: &Summary, k: f32) -> f32 {
 /// place so the window size and the painting code cannot drift.
 fn panel_height(k: f32) -> f32 {
     let sep_h = 2.0 * SPACE_XS * k + 1.0;
-    2.0 * MENU_ROW_H * k + 5.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
+    2.0 * MENU_ROW_H * k + 6.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
         + 2.0 * SPACE_S * k
 }
 
@@ -1234,6 +1241,388 @@ fn setup_fonts(ctx: &egui::Context, weight: Weight) {
         prop.splice(insert_at..insert_at, chain);
     }
     ctx.set_fonts(fonts);
+}
+
+// ------------------------------------------------------------------ Taskbar strip
+
+/// Small always-on-top strip pinned to the taskbar row showing CPU / memory /
+/// network-rate pills (design reference: taskbar stats bar). Runs on its own
+/// Win32 thread with a plain message loop so it never shares the eframe/winit
+/// event loop, GL context or window style with the HUD.
+#[cfg(windows)]
+mod taskbar_strip {
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect,
+        GetDC, GetTextExtentPoint32W, InvalidateRect, PAINTSTRUCT, ReleaseDC, RoundRect,
+        SelectObject, SetBkMode, SetTextColor, TextOutW,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFTABLE};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    use windows_sys::Win32::UI::Shell::{SHAppBarMessage, APPBARDATA};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetMessageW,
+        PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+        TranslateMessage, KillTimer, MoveWindow, WNDCLASSEXW, HTTRANSPARENT,
+        LWA_COLORKEY, SW_HIDE, SW_SHOW, WM_DESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
+    };
+
+    /// Color-key background color: pixels painted this color show the desktop.
+    const KEY: COLORREF = 0x00030201;
+    const PILL_BG: COLORREF = 0x00262626;
+    const CYAN: COLORREF = 0x00E1D04D;
+    const PURPLE: COLORREF = 0x00BC47AB;
+    const ORANGE: COLORREF = 0x004DB7FF;
+    const WHITE: COLORREF = 0x00F0F0F0;
+    const GREEN: COLORREF = 0x006AAB66;
+    const PINK: COLORREF = 0x009262F0;
+    const MARGIN: i32 = 4;
+    const GAP: i32 = 6;
+    const PAD_X: i32 = 10;
+    const DOT: i32 = 6;
+    const DOT_GAP: i32 = 4;
+    const PIECE_GAP: i32 = 4;
+
+    pub(crate) static ENABLED: AtomicBool = AtomicBool::new(true);
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    static STATE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+    static FONT: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+    struct Stats {
+        cpu: String,
+        mem: String,
+        down: String,
+        up: String,
+        prev_cpu: Option<(u64, u64, u64)>,
+        prev_net: Option<(u32, u32)>,
+        prev_t: Instant,
+    }
+
+    impl Stats {
+        fn new() -> Self {
+            Stats {
+                cpu: String::from("--"),
+                mem: String::from("--"),
+                down: String::from("--"),
+                up: String::from("--"),
+                prev_cpu: None,
+                prev_net: None,
+                prev_t: Instant::now(),
+            }
+        }
+    }
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Bytes/sec -> human rate, matching the taskbar reference style.
+    pub fn fmt_rate(bytes_per_sec: f64) -> String {
+        if bytes_per_sec >= 1024.0 * 1024.0 {
+            format!("{:.1} MB/s", bytes_per_sec / 1024.0 / 1024.0)
+        } else {
+            format!("{} KB/s", (bytes_per_sec / 1024.0).round() as u64)
+        }
+    }
+
+    pub fn spawn(enabled: bool) {
+        ENABLED.store(enabled, Ordering::Relaxed);
+        std::thread::spawn(|| unsafe { run() });
+    }
+
+    struct Seg {
+        dot: Option<COLORREF>,
+        pieces: Vec<(COLORREF, String)>,
+    }
+
+    unsafe fn segs(stats: &Stats) -> Vec<Seg> {
+        vec![
+            Seg {
+                dot: Some(CYAN),
+                pieces: vec![(CYAN, "CPU".to_string()), (CYAN, stats.cpu.clone())],
+            },
+            Seg {
+                dot: Some(PURPLE),
+                pieces: vec![(WHITE, "内存".to_string()), (ORANGE, stats.mem.clone())],
+            },
+            Seg {
+                dot: None,
+                pieces: vec![
+                    (GREEN, "↓".to_string()),
+                    (WHITE, stats.down.clone()),
+                    (PINK, "↑".to_string()),
+                    (WHITE, stats.up.clone()),
+                ],
+            },
+        ]
+    }
+
+    unsafe fn sample(stats: &mut Stats) {
+        // CPU: busy delta between samples.
+        let mut idle = std::mem::zeroed::<FILETIME>();
+        let mut kern = std::mem::zeroed::<FILETIME>();
+        let mut usr = std::mem::zeroed::<FILETIME>();
+        if GetSystemTimes(&mut idle, &mut kern, &mut usr) != 0 {
+            let ft = |f: FILETIME| -> u64 {
+                f.dwLowDateTime as u64 | ((f.dwHighDateTime as u64) << 32)
+            };
+            let now = (ft(idle), ft(kern), ft(usr));
+            if let Some((pi, pk, pu)) = stats.prev_cpu {
+                let dt = now.0 - pi + (now.1 - pk) + (now.2 - pu);
+                let busy = now.0 - pi;
+                stats.cpu = if dt > 0 {
+                    format!("{}%", ((dt - busy) * 100 / dt.max(1)) as u32)
+                } else {
+                    stats.cpu.clone()
+                };
+            }
+            stats.prev_cpu = Some(now);
+        }
+        // Memory: OS-reported load percent.
+        let mut ms = std::mem::zeroed::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>();
+        ms.dwLength = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut ms) != 0 {
+            stats.mem = format!("{}%", ms.dwMemoryLoad);
+        }
+        // Network: octet deltas over the sampling interval, loopback and
+        // tunnel adapters excluded. GetIfTable (not GetIfTable2) because the
+        // mingw import library lacks FreeIfTable2.
+        let mut dwsize = 0u32;
+        if GetIfTable(std::ptr::null_mut(), &mut dwsize, 0) == 0 && dwsize > 0 {
+            let mut buf = vec![0u8; dwsize as usize];
+            if GetIfTable(buf.as_mut_ptr() as *mut _, &mut dwsize, 0) == 0 {
+                let table = &*(buf.as_ptr() as *const MIB_IFTABLE);
+                let rows =
+                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                let mut inn = 0u32;
+                let mut out = 0u32;
+                for row in rows {
+                    if row.dwType == 24 || row.dwType == 131 {
+                        continue;
+                    }
+                    inn = inn.wrapping_add(row.dwInOctets);
+                    out = out.wrapping_add(row.dwOutOctets);
+                }
+                let now = Instant::now();
+                let dt = now.duration_since(stats.prev_t).as_secs_f64();
+                if let Some((pi, po)) = stats.prev_net {
+                    if dt > 0.0 {
+                        let din = inn.wrapping_sub(pi) as f64 / dt;
+                        let dout = out.wrapping_sub(po) as f64 / dt;
+                        stats.down = fmt_rate(din);
+                        stats.up = fmt_rate(dout);
+                    }
+                }
+                stats.prev_net = Some((inn, out));
+                stats.prev_t = now;
+            }
+        }
+    }
+
+    unsafe fn measure(hdc: *mut std::ffi::c_void, seg_list: &[Seg]) -> i32 {
+        let mut total = MARGIN;
+        let mut size = std::mem::zeroed::<SIZE>();
+        for seg in seg_list {
+            let mut pw = PAD_X * 2;
+            if seg.dot.is_some() {
+                pw += DOT + DOT_GAP;
+            }
+            for (i, (_, text)) in seg.pieces.iter().enumerate() {
+                let tw = w(text);
+                GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
+                pw += size.cx;
+                if i + 1 < seg.pieces.len() {
+                    pw += PIECE_GAP;
+                }
+            }
+            total += pw + GAP;
+        }
+        total - GAP + MARGIN
+    }
+
+    unsafe fn paint(hwnd: HWND, hdc: *mut std::ffi::c_void, seg_list: &[Seg], strip_h: i32) {
+        let key_brush = CreateSolidBrush(KEY);
+        let mut cr = std::mem::zeroed::<RECT>();
+        GetClientRect(hwnd, &mut cr);
+        FillRect(hdc, &cr, key_brush);
+        DeleteObject(key_brush as *mut _);
+        SetBkMode(hdc, 1); // TRANSPARENT
+        SelectObject(hdc, FONT.load(Ordering::Relaxed) as *mut _);
+        let pill_h = strip_h - 8;
+        let pill_y = 4;
+        let mut x = MARGIN;
+        let mut size = std::mem::zeroed::<SIZE>();
+        for seg in seg_list {
+            let mut pw = PAD_X * 2;
+            if seg.dot.is_some() {
+                pw += DOT + DOT_GAP;
+            }
+            for (i, (_, text)) in seg.pieces.iter().enumerate() {
+                let tw = w(text);
+                GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
+                pw += size.cx;
+                if i + 1 < seg.pieces.len() {
+                    pw += PIECE_GAP;
+                }
+            }
+            let pill_brush = CreateSolidBrush(PILL_BG);
+            RoundRect(hdc, x, pill_y, x + pw, pill_y + pill_h, pill_h, pill_h);
+            DeleteObject(pill_brush as *mut _);
+            let mut cx = x + PAD_X;
+            let cy = pill_y + pill_h / 2;
+            if let Some(dot_c) = seg.dot {
+                let dot_brush = CreateSolidBrush(dot_c);
+                Ellipse(hdc, cx, cy - DOT / 2, cx + DOT, cy + DOT / 2);
+                DeleteObject(dot_brush as *mut _);
+                cx += DOT + DOT_GAP;
+            }
+            for (i, (color, text)) in seg.pieces.iter().enumerate() {
+                SetTextColor(hdc, *color);
+                let tw = w(text);
+                TextOutW(hdc, cx, pill_y + (pill_h - 18) / 2, tw.as_ptr(), tw.len() as i32 - 1);
+                GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
+                cx += size.cx;
+                if i + 1 < seg.pieces.len() {
+                    cx += PIECE_GAP;
+                }
+            }
+            x += pw + GAP;
+        }
+    }
+
+    unsafe fn reposition(hwnd: HWND, stats: &Stats) {
+        let mut abd = std::mem::zeroed::<APPBARDATA>();
+        abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+        if SHAppBarMessage(5, &mut abd) == 0 {
+            // ABM_GETTASKBARPOS failed: taskbar auto-hidden or gone.
+            if SHOWN.load(Ordering::Relaxed) {
+                ShowWindow(hwnd, SW_HIDE);
+                SHOWN.store(false, Ordering::Relaxed);
+            }
+            return;
+        }
+        let r = abd.rc;
+        let th = r.bottom - r.top;
+        let tw = r.right - r.left;
+        if th <= 0 || tw <= 0 {
+            if SHOWN.load(Ordering::Relaxed) {
+                ShowWindow(hwnd, SW_HIDE);
+                SHOWN.store(false, Ordering::Relaxed);
+            }
+            return;
+        }
+        let strip_h = th.min(44);
+        let hdc = GetDC(hwnd);
+        let strip_w = measure(hdc, &segs(stats));
+        ReleaseDC(hwnd, hdc);
+        let (x, y) = match abd.uEdge {
+            3 => (r.left + 8, r.top + (th - strip_h) / 2), // ABE_BOTTOM
+            1 => (r.left + 8, r.top + (th - strip_h) / 2), // ABE_TOP
+            0 => (r.left + 8, r.top + 8),                  // ABE_LEFT
+            _ => (r.right - strip_w - 8, r.top + 8),       // ABE_RIGHT
+        };
+        if !SHOWN.load(Ordering::Relaxed) {
+            ShowWindow(hwnd, SW_SHOW);
+            SHOWN.store(true, Ordering::Relaxed);
+        }
+        MoveWindow(hwnd, x, y, strip_w, strip_h, 1);
+    }
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_TIMER => {
+                if !ENABLED.load(Ordering::Relaxed) {
+                    if SHOWN.load(Ordering::Relaxed) {
+                        ShowWindow(hwnd, SW_HIDE);
+                        SHOWN.store(false, Ordering::Relaxed);
+                    }
+                    return 0;
+                }
+                if !SHOWN.load(Ordering::Relaxed) {
+                    ShowWindow(hwnd, SW_SHOW);
+                    SHOWN.store(true, Ordering::Relaxed);
+                }
+                let stats = &mut *(STATE.load(Ordering::Relaxed) as *mut Stats);
+                sample(stats);
+                reposition(hwnd, stats);
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+                0
+            }
+            WM_PAINT => {
+                let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let stats = &*(STATE.load(Ordering::Relaxed) as *const Stats);
+                let r = ps.rcPaint;
+                paint(hwnd, hdc, &segs(stats), r.bottom - r.top);
+                EndPaint(hwnd, &mut ps);
+                0
+            }
+            WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    unsafe fn run() {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let cname = w("BasaltTaskbarStrip");
+        let mut wc = std::mem::zeroed::<WNDCLASSEXW>();
+        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        wc.hCursor = std::ptr::null_mut();
+        wc.hbrBackground = std::ptr::null_mut();
+        wc.lpszClassName = cname.as_ptr();
+        if RegisterClassExW(&wc) == 0 {
+            crate::log::error("taskbar strip: class register failed");
+            return;
+        }
+        let hwnd = CreateWindowExW(
+            (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE) as u32,
+            cname.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            crate::log::error("taskbar strip: window create failed");
+            return;
+        }
+        SetLayeredWindowAttributes(hwnd, KEY, 0, LWA_COLORKEY);
+        let face = w("Microsoft YaHei UI");
+        let font = CreateFontW(
+            18, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr(),
+        );
+        FONT.store(font as *mut (), Ordering::Relaxed);
+        let mut msg = std::mem::zeroed::<windows_sys::Win32::UI::WindowsAndMessaging::MSG>();
+        let stats = Box::new(Stats::new());
+        STATE.store(Box::into_raw(stats) as *mut (), Ordering::Relaxed);
+        SetTimer(hwnd, 1, 1000, None);
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&mut msg);
+            DispatchMessageW(&mut msg);
+        }
+        KillTimer(hwnd, 1);
+        DestroyWindow(hwnd);
+    }
 }
 
 // ------------------------------------------------------------------ App
@@ -1912,7 +2301,7 @@ impl App {
         // --- Grouped settings rows: address / font / skin ---
         let group_rect = Rect::from_min_max(
             Pos2::new(origin.x + pad + SPACE_S * k, y),
-            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 5.0 * row_h),
+            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 6.0 * row_h),
         );
         ui.painter().rect(
             group_rect,
@@ -1920,7 +2309,7 @@ impl App {
             p.surface,
             Stroke::new(1.0_f32, p.hairline),
         );
-        for i in 1..5 {
+        for i in 1..6 {
             sep(
                 ui,
                 group_rect.left() + SPACE_M * k,
@@ -2245,7 +2634,69 @@ impl App {
             };
             row_ui.painter().circle_filled(Pos2::new(knob_x, cy), knob_r, knob_c);
         }
-        y += 5.0 * row_h;
+        // Row 6: taskbar stats strip on/off.
+        {
+            let row = settings_row_rect(group_rect, 5, row_h);
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("panel_taskbar_row")
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing = Vec2::new(SPACE_S * k, 0.0);
+            row_ui.add_space(SPACE_M * k);
+            let (label_rect, _) =
+                row_ui.allocate_exact_size(Vec2::new(label_w, control_h), egui::Sense::hover());
+            row_ui.painter().text(
+                label_rect.left_center(),
+                Align2::LEFT_CENTER,
+                "任务栏",
+                TextStyle::Body.resolve(row_ui.style()),
+                p.muted,
+            );
+            let sw_w = 40.0 * k;
+            let sw_h = 20.0 * k;
+            let (zone_rect, zone_resp) = row_ui.allocate_exact_size(
+                Vec2::new(sw_w, control_h),
+                egui::Sense::click(),
+            );
+            if zone_resp.clicked() {
+                self.cfg.taskbar_stats = !self.cfg.taskbar_stats;
+                #[cfg(windows)]
+                taskbar_strip::ENABLED.store(
+                    self.cfg.taskbar_stats,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                dirty = true;
+            }
+            let cy = zone_rect.center().y;
+            let track = Rect::from_min_max(
+                Pos2::new(zone_rect.left(), cy - sw_h / 2.0),
+                Pos2::new(zone_rect.left() + sw_w, cy + sw_h / 2.0),
+            );
+            let hovered = zone_resp.hovered();
+            let (mut track_c, knob_c) = if self.cfg.taskbar_stats {
+                (p.accent, p.on_accent)
+            } else {
+                (p.track, p.muted)
+            };
+            if hovered {
+                track_c = if self.cfg.taskbar_stats {
+                    p.accent_hover
+                } else {
+                    p.surface_hi
+                };
+            }
+            row_ui.painter().rect_filled(track, egui::Rounding::same(sw_h / 2.0), track_c);
+            let knob_r = sw_h / 2.0 - 2.0 * k;
+            let knob_x = if self.cfg.taskbar_stats {
+                track.right() - sw_h / 2.0
+            } else {
+                track.left() + sw_h / 2.0
+            };
+            row_ui.painter().circle_filled(Pos2::new(knob_x, cy), knob_r, knob_c);
+        }
+        y += 6.0 * row_h;
         sep(ui, origin.x + pad, origin.x + w - pad, y + SPACE_XS * k + 0.5);
         y += sep_h;
 
@@ -2893,6 +3344,8 @@ fn main() -> eframe::Result<()> {
 
     let cfg = load_config();
     apply_autostart(cfg.autostart);
+    #[cfg(windows)]
+    taskbar_strip::spawn(cfg.taskbar_stats);
     let open_settings = args.iter().any(|a| a == "--settings");
     log::info(&format!(
         "start v{} font={:.1} host={}:{} pinned={} skin={:?}",
@@ -3093,6 +3546,7 @@ mod tests {
             font_size: 18.3,
             skin: SkinMode::Light,
             weight: Weight::Bold,
+            taskbar_stats: true,
             autostart: true,
         };
         let s = serde_json::to_string(&c).unwrap();
@@ -3115,6 +3569,9 @@ mod tests {
         assert_eq!(Config::default().weight, Weight::Medium);
         let bold = parse_config(&format!(r#"{},"weight":"Bold"}}"#, base)).unwrap();
         assert_eq!(bold.weight, Weight::Bold);
+        let off = parse_config(&format!(r#"{},"taskbar_stats":false}}"#, base)).unwrap();
+        assert!(!off.taskbar_stats);
+        assert!(Config::default().taskbar_stats);
     }
 
     #[test]
@@ -3210,10 +3667,10 @@ mod tests {
 
     #[test]
     fn panel_dimensions_follow_shared_metrics() {
-        // Two action rows + five settings rows + footer + two separators
+        // Two action rows + six settings rows + footer + two separators
         // + top/bottom padding, all from the shared scale table.
         let expected_h = 2.0 * MENU_ROW_H
-            + 5.0 * SETTINGS_ROW_H
+            + 6.0 * SETTINGS_ROW_H
             + 32.0
             + 2.0 * (2.0 * SPACE_XS + 1.0)
             + 2.0 * SPACE_S;
