@@ -1466,7 +1466,10 @@ mod taskbar_strip {
         FillRect(hdc, &cr, key_brush);
         DeleteObject(key_brush as *mut _);
         SetBkMode(hdc, 1); // TRANSPARENT
-        let tall = px(scale, CAP_L).min(row_h - px(scale, 6.));
+        // Calibrated against the running Argus 0.9.1 at 150%: its capsule
+        // reads 35 rows solid-equivalent (1386-1420 on a 72 px row); GDI
+        // RoundRect here renders tall-1 solid rows, hence the +1.
+        let tall = px(scale, CAP_L).min(row_h - px(scale, 6.)) + 1;
         let y = (row_h - tall) / 2;
         let gap = px(scale, GAP_L);
         let mut x = px(scale, MARGIN_L);
