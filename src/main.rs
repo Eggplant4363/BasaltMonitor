@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.14";
+const VERSION: &str = "2.1.15";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -1266,7 +1266,8 @@ mod taskbar_strip {
         GetMessageW,
         PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
         TranslateMessage, KillTimer, MoveWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, WNDCLASSEXW, HTTRANSPARENT,
+        SWP_NOSIZE, WNDCLASSEXW, HTTRANSPARENT, FindWindowW, GetWindow, GetWindowRect,
+        IsWindowVisible, GW_CHILD, GW_HWNDNEXT,
         LWA_COLORKEY, SW_HIDE, SW_SHOW, WM_DESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         WS_POPUP,
@@ -1472,11 +1473,42 @@ mod taskbar_strip {
         let hdc = GetDC(hwnd);
         let strip_w = measure(hdc, &segs(stats));
         ReleaseDC(hwnd, hdc);
+        // Other taskbar widgets live as children of Shell_TrayWnd, so top-level
+        // enumeration cannot see them. Walk the tray child chain every tick and
+        // keep clear of any visible widget on the left half of the row; full-width
+        // infrastructure windows and center/right clusters are not obstacles.
+        let mut blocked = r.left;
+        let tray_cls = w("Shell_TrayWnd");
+        let tray = FindWindowW(tray_cls.as_ptr(), std::ptr::null());
+        if !tray.is_null() {
+            let center = (r.left + r.right) / 2;
+            let mut child = GetWindow(tray, GW_CHILD);
+            while !child.is_null() {
+                let mut cr = std::mem::zeroed::<RECT>();
+                if GetWindowRect(child, &mut cr) != 0
+                    && IsWindowVisible(child) != 0
+                    && cr.right > cr.left
+                    && (cr.right - cr.left) * 5 < (r.right - r.left) * 3
+                    && cr.right <= center
+                    && cr.bottom > r.top
+                    && cr.top < r.bottom
+                    && cr.right > blocked
+                {
+                    blocked = cr.right;
+                }
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+        }
+        let left_x = if blocked > r.left {
+            (blocked + 8).min(r.right - strip_w - 8)
+        } else {
+            r.left + 8
+        };
         let (x, y) = match abd.uEdge {
-            3 => (r.left + 8, r.top + (th - strip_h) / 2), // ABE_BOTTOM
-            1 => (r.left + 8, r.top + (th - strip_h) / 2), // ABE_TOP
-            0 => (r.left + 8, r.top + 8),                  // ABE_LEFT
-            _ => (r.right - strip_w - 8, r.top + 8),       // ABE_RIGHT
+            3 => (left_x, r.top + (th - strip_h) / 2), // ABE_BOTTOM
+            1 => (left_x, r.top + (th - strip_h) / 2), // ABE_TOP
+            0 => (left_x, r.top + 8),                  // ABE_LEFT
+            _ => (r.right - strip_w - 8, r.top + 8),   // ABE_RIGHT
         };
         if !SHOWN.load(Ordering::Relaxed) {
             ShowWindow(hwnd, SW_SHOW);
