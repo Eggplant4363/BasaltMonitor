@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.15";
+const VERSION: &str = "2.1.16";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -1255,11 +1255,13 @@ mod taskbar_strip {
     use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect,
+        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
+        FillRect, PS_NULL,
         GetDC, GetTextExtentPoint32W, InvalidateRect, PAINTSTRUCT, ReleaseDC, RoundRect,
         SelectObject, SetBkMode, SetTextColor, TextOutW,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::Shell::{SHAppBarMessage, APPBARDATA};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -1275,7 +1277,7 @@ mod taskbar_strip {
 
     /// Color-key background color: pixels painted this color show the desktop.
     const KEY: COLORREF = 0x00030201;
-    const PILL_BG: COLORREF = 0x00262626;
+    const PILL_BG: COLORREF = 0x00373534;
     const CYAN: COLORREF = 0x00E1D04D;
     const PURPLE: COLORREF = 0x00BC47AB;
     const ORANGE: COLORREF = 0x004DB7FF;
@@ -1285,17 +1287,27 @@ mod taskbar_strip {
     const GRAY: COLORREF = 0x009E9E9E;
     const RED: COLORREF = 0x004D4DF0;
     const SUBTLE: COLORREF = 0x00AAAAAA;
-    const MARGIN: i32 = 4;
-    const GAP: i32 = 6;
-    const PAD_X: i32 = 10;
-    const DOT: i32 = 6;
-    const DOT_GAP: i32 = 4;
-    const PIECE_GAP: i32 = 4;
+    /// Geometry mirrors Argus's taskbar capsules (argus-view-logic
+    /// taskbar_layout.rs `capsules`): logical pixels times the DPI scale,
+    /// so the strip keeps Argus's proportions at any scaling.
+    fn scale() -> f32 {
+        unsafe { GetDpiForSystem() }.max(96) as f32 / 96.
+    }
+    fn px(scale: f32, logical: f32) -> i32 {
+        (logical * scale).round() as i32
+    }
+    const MARGIN_L: f32 = 8.;
+    const GAP_L: f32 = 5.;
+    const INSIDE_L: f32 = 9.;
+    const DOT_L: f32 = 7.;
+    const CAP_L: f32 = 30.;
+    const NAME_L: f32 = 13.;
+    const VALUE_L: f32 = 14.;
+    const UNIT_L: f32 = 12.;
 
     pub(crate) static ENABLED: AtomicBool = AtomicBool::new(true);
     static SHOWN: AtomicBool = AtomicBool::new(false);
     static STATE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
-    static FONT: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
     static SUMMARY: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
     struct Stats {
@@ -1325,31 +1337,46 @@ mod taskbar_strip {
         std::thread::spawn(move || unsafe { run(summary) });
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Name,
+        Value,
+        Unit,
+    }
+
+    fn kind_size(kind: Kind, scale: f32) -> i32 {
+        match kind {
+            Kind::Name => px(scale, NAME_L),
+            Kind::Value => px(scale, VALUE_L),
+            Kind::Unit => px(scale, UNIT_L),
+        }
+    }
+
     struct Seg {
         dot: Option<COLORREF>,
-        pieces: Vec<(COLORREF, String)>,
+        pieces: Vec<(COLORREF, String, Kind)>,
     }
 
     unsafe fn segs(stats: &Stats) -> Vec<Seg> {
         vec![
             Seg {
                 dot: Some(stats.status_color),
-                pieces: vec![(WHITE, stats.status.clone())],
+                pieces: vec![(WHITE, stats.status.clone(), Kind::Name)],
             },
             Seg {
                 dot: Some(CYAN),
                 pieces: vec![
-                    (CYAN, "PP".to_string()),
-                    (WHITE, stats.pp.clone()),
-                    (SUBTLE, "tok/s".to_string()),
+                    (CYAN, "PP".to_string(), Kind::Name),
+                    (WHITE, stats.pp.clone(), Kind::Value),
+                    (SUBTLE, "tok/s".to_string(), Kind::Unit),
                 ],
             },
             Seg {
                 dot: Some(PINK),
                 pieces: vec![
-                    (PINK, "TG".to_string()),
-                    (WHITE, stats.tg.clone()),
-                    (SUBTLE, "tok/s".to_string()),
+                    (PINK, "TG".to_string(), Kind::Name),
+                    (WHITE, stats.tg.clone(), Kind::Value),
+                    (SUBTLE, "tok/s".to_string(), Kind::Unit),
                 ],
             },
         ]
@@ -1377,74 +1404,91 @@ mod taskbar_strip {
         }
     }
 
-    unsafe fn measure(hdc: *mut std::ffi::c_void, seg_list: &[Seg]) -> i32 {
-        let mut total = MARGIN;
-        let mut size = std::mem::zeroed::<SIZE>();
-        for seg in seg_list {
-            let mut pw = PAD_X * 2;
-            if seg.dot.is_some() {
-                pw += DOT + DOT_GAP;
-            }
-            for (i, (_, text)) in seg.pieces.iter().enumerate() {
-                let tw = w(text);
-                GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
-                pw += size.cx;
-                if i + 1 < seg.pieces.len() {
-                    pw += PIECE_GAP;
-                }
-            }
-            total += pw + GAP;
-        }
-        total - GAP + MARGIN
+    unsafe fn make_font(size: i32) -> *mut std::ffi::c_void {
+        let face = w("Microsoft YaHei UI");
+        CreateFontW(size, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr())
     }
 
-    unsafe fn paint(hwnd: HWND, hdc: *mut std::ffi::c_void, seg_list: &[Seg], strip_h: i32) {
+    unsafe fn seg_width(hdc: *mut std::ffi::c_void, seg: &Seg, scale: f32) -> i32 {
+        let mut pw = px(scale, INSIDE_L) * 2;
+        if seg.dot.is_some() {
+            pw += px(scale, DOT_L) + px(scale, GAP_L);
+        }
+        let mut size = std::mem::zeroed::<SIZE>();
+        for (i, (_, text, kind)) in seg.pieces.iter().enumerate() {
+            let font = make_font(kind_size(*kind, scale));
+            let old_font = SelectObject(hdc, font);
+            let tw = w(text);
+            GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
+            SelectObject(hdc, old_font);
+            DeleteObject(font);
+            pw += size.cx;
+            if i + 1 < seg.pieces.len() {
+                pw += px(scale, GAP_L);
+            }
+        }
+        pw
+    }
+
+    unsafe fn measure(hdc: *mut std::ffi::c_void, seg_list: &[Seg], scale: f32) -> i32 {
+        let mut total = px(scale, MARGIN_L);
+        for seg in seg_list {
+            total += seg_width(hdc, seg, scale) + px(scale, GAP_L);
+        }
+        total - px(scale, GAP_L) + px(scale, MARGIN_L)
+    }
+
+    unsafe fn paint(hwnd: HWND, hdc: *mut std::ffi::c_void, seg_list: &[Seg], scale: f32) {
         let key_brush = CreateSolidBrush(KEY);
         let mut cr = std::mem::zeroed::<RECT>();
         GetClientRect(hwnd, &mut cr);
+        let row_h = cr.bottom - cr.top;
         FillRect(hdc, &cr, key_brush);
         DeleteObject(key_brush as *mut _);
         SetBkMode(hdc, 1); // TRANSPARENT
-        SelectObject(hdc, FONT.load(Ordering::Relaxed) as *mut _);
-        let pill_h = strip_h - 8;
-        let pill_y = 4;
-        let mut x = MARGIN;
-        let mut size = std::mem::zeroed::<SIZE>();
+        let tall = px(scale, CAP_L).min(row_h - px(scale, 4.));
+        let y = (row_h - tall) / 2;
+        let gap = px(scale, GAP_L);
+        let mut x = px(scale, MARGIN_L);
         for seg in seg_list {
-            let mut pw = PAD_X * 2;
-            if seg.dot.is_some() {
-                pw += DOT + DOT_GAP;
-            }
-            for (i, (_, text)) in seg.pieces.iter().enumerate() {
-                let tw = w(text);
-                GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
-                pw += size.cx;
-                if i + 1 < seg.pieces.len() {
-                    pw += PIECE_GAP;
-                }
-            }
+            let pw = seg_width(hdc, seg, scale);
             let pill_brush = CreateSolidBrush(PILL_BG);
-            RoundRect(hdc, x, pill_y, x + pw, pill_y + pill_h, pill_h, pill_h);
+            let pill_pen = CreatePen(PS_NULL, 0, PILL_BG);
+            let old_pen = SelectObject(hdc, pill_pen as *mut _);
+            let old_brush = SelectObject(hdc, pill_brush as *mut _);
+            RoundRect(hdc, x, y, x + pw, y + tall, tall, tall);
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
             DeleteObject(pill_brush as *mut _);
-            let mut cx = x + PAD_X;
-            let cy = pill_y + pill_h / 2;
+            DeleteObject(pill_pen as *mut _);
+            let mut cx = x + px(scale, INSIDE_L);
+            let cy = y + tall / 2;
             if let Some(dot_c) = seg.dot {
+                let dot = px(scale, DOT_L);
                 let dot_brush = CreateSolidBrush(dot_c);
-                Ellipse(hdc, cx, cy - DOT / 2, cx + DOT, cy + DOT / 2);
+                let old_dot = SelectObject(hdc, dot_brush as *mut _);
+                Ellipse(hdc, cx, cy - dot / 2, cx + dot, cy + dot / 2);
+                SelectObject(hdc, old_dot);
                 DeleteObject(dot_brush as *mut _);
-                cx += DOT + DOT_GAP;
+                cx += dot + gap;
             }
-            for (i, (color, text)) in seg.pieces.iter().enumerate() {
+            for (i, (color, text, kind)) in seg.pieces.iter().enumerate() {
+                let size = kind_size(*kind, scale);
+                let font = make_font(size);
+                let old_font = SelectObject(hdc, font);
                 SetTextColor(hdc, *color);
                 let tw = w(text);
-                TextOutW(hdc, cx, pill_y + (pill_h - 18) / 2, tw.as_ptr(), tw.len() as i32 - 1);
-                GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
-                cx += size.cx;
+                TextOutW(hdc, cx, y + (tall - size) / 2, tw.as_ptr(), tw.len() as i32 - 1);
+                let mut sz = std::mem::zeroed::<SIZE>();
+                GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut sz);
+                SelectObject(hdc, old_font);
+                DeleteObject(font);
+                cx += sz.cx;
                 if i + 1 < seg.pieces.len() {
-                    cx += PIECE_GAP;
+                    cx += gap;
                 }
             }
-            x += pw + GAP;
+            x += pw + gap;
         }
     }
 
@@ -1471,7 +1515,8 @@ mod taskbar_strip {
         }
         let strip_h = th.min(44);
         let hdc = GetDC(hwnd);
-        let strip_w = measure(hdc, &segs(stats));
+        let scale = scale();
+        let strip_w = measure(hdc, &segs(stats), scale);
         ReleaseDC(hwnd, hdc);
         // Other taskbar widgets live as children of Shell_TrayWnd, so top-level
         // enumeration cannot see them. Walk the tray child chain every tick and
@@ -1553,7 +1598,7 @@ mod taskbar_strip {
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let stats = &*(STATE.load(Ordering::Relaxed) as *const Stats);
                 let r = ps.rcPaint;
-                paint(hwnd, hdc, &segs(stats), r.bottom - r.top);
+                paint(hwnd, hdc, &segs(stats), scale());
                 EndPaint(hwnd, &mut ps);
                 0
             }
@@ -1605,11 +1650,6 @@ mod taskbar_strip {
             return;
         }
         SetLayeredWindowAttributes(hwnd, KEY, 0, LWA_COLORKEY);
-        let face = w("Microsoft YaHei UI");
-        let font = CreateFontW(
-            18, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr(),
-        );
-        FONT.store(font as *mut (), Ordering::Relaxed);
         let mut msg = std::mem::zeroed::<windows_sys::Win32::UI::WindowsAndMessaging::MSG>();
         let stats = Box::new(Stats::new());
         STATE.store(Box::into_raw(stats) as *mut (), Ordering::Relaxed);
