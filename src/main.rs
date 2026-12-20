@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.22";
+const VERSION: &str = "2.1.23";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -1255,7 +1255,7 @@ mod taskbar_strip {
     use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
+        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint,
         FillRect, GetDC, GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, PAINTSTRUCT,
         PS_NULL, ReleaseDC, RoundRect, SetPixelV,
         SelectObject, SetBkMode, SetTextColor, TextOutW,
@@ -1280,14 +1280,11 @@ mod taskbar_strip {
     const KEY: COLORREF = 0x00030201;
     const PILL_BG: COLORREF = 0x00373534;
     const CYAN: COLORREF = 0x00E1D04D;
-    const PURPLE: COLORREF = 0x00BC47AB;
     const ORANGE: COLORREF = 0x004DB7FF;
-    const WHITE: COLORREF = 0x00F0F0F0;
     const GREEN: COLORREF = 0x006AAB66;
     const PINK: COLORREF = 0x009262F0;
     const GRAY: COLORREF = 0x009E9E9E;
     const RED: COLORREF = 0x004D4DF0;
-    const SUBTLE: COLORREF = 0x00AAAAAA;
     /// Argus taskbar_draw.rs colors(): dark theme dims names to 0.78 and
     /// units to 0.6 of the run color, alpha-blended over the pill bg.
     const NAME_WHITE: COLORREF = 0x00C7C7C7;
@@ -1366,6 +1363,87 @@ mod taskbar_strip {
         match kind {
             Kind::Value => 500,
             _ => 400,
+        }
+    }
+
+    /// Capsule height in physical rows (Argus capsules():
+    /// min(px(30), row_h - px(4))).
+    fn capsule_tall(row_h: i32, scale: f32) -> i32 {
+        px(scale, CAP_L).min(row_h - px(scale, 4.))
+    }
+
+    /// Capsule top offset inside the taskbar row, row-local: (row_h - tall)/2.
+    fn capsule_y(row_h: i32, scale: f32) -> i32 {
+        (row_h - capsule_tall(row_h, scale)) / 2
+    }
+
+    /// Row-local shared text baseline (Argus capsules():
+    /// y + round((tall + cap(value_size)) / 2), cap = 0.70 em). Every run in
+    /// the capsule seats on this baseline at tmAscent above it.
+    fn baseline_y(row_h: i32, scale: f32) -> i32 {
+        let cap = 0.70 * kind_size(Kind::Value, scale) as f32;
+        capsule_y(row_h, scale)
+            + ((capsule_tall(row_h, scale) as f32 + cap) / 2.).round() as i32
+    }
+
+    /// Dot centre, pixel-centre aligned: for a box of `dot` columns starting
+    /// at cx the centre is cx + dot/2, so every pixel centre sits on an
+    /// integer offset and the anti-aliased footprint stays exactly `dot`
+    /// columns (measured 11 at 150%, matching Argus rows 1398-1408).
+    fn dot_center_x(cx: i32, scale: f32) -> f32 {
+        cx as f32 + px(scale, DOT_L) as f32 / 2.0
+    }
+
+    /// Visible right edge of the other widget: Argus keeps px(8) of
+    /// transparent margin inside its window (capsules() MARGIN_L), so
+    /// window.right - px(8) is one past its last capsule column. Never probe
+    /// the screen here: once my capsule overlaps its window area the probe
+    /// reads my own pixels back and the window oscillates.
+    fn visible_right(obs_right: i32, scale: f32) -> i32 {
+        obs_right - px(scale, MARGIN_L)
+    }
+
+    /// Strip left edge: one capsule-gap after the other widget's visible
+    /// right edge, clamped into the taskbar row.
+    fn strip_left(obs_right: i32, scale: f32, r_left: i32, r_right: i32, strip_w: i32) -> i32 {
+        let vis = visible_right(obs_right, scale);
+        (vis + px(scale, GAP_L) - px(scale, MARGIN_L))
+            .max(r_left)
+            .min(r_right - strip_w - 8)
+    }
+
+    #[cfg(test)]
+    mod layout_tests {
+        use super::*;
+
+        #[test]
+        fn capsule_metrics_match_argus_at_150_percent() {
+            // 72 px taskbar row: tall = min(45, 72 - 6) = 45, y = (72-45)/2 = 13.
+            assert_eq!(capsule_tall(72, 1.5), 45);
+            assert_eq!(capsule_y(72, 1.5), 13);
+        }
+
+        #[test]
+        fn baseline_sits_on_the_shared_cap_height() {
+            // value font px(14)*1.5 = 21, cap = 14.7, (45 + 14.7)/2 -> 30, +13 = 43.
+            assert_eq!(baseline_y(72, 1.5), 43);
+        }
+
+        #[test]
+        fn dot_centre_is_pixel_aligned() {
+            // 11-column box starting at cx: centre cx+5.5 puts every pixel
+            // centre on an integer offset, footprint stays 11 columns.
+            assert_eq!(dot_center_x(26, 1.5), 31.5);
+        }
+
+        #[test]
+        fn placement_keeps_one_gap_after_the_other_widget() {
+            // Argus window right 547 -> visible 535; +gap 8 - margin 12 = 531.
+            assert_eq!(strip_left(547, 1.5, 0, 2560, 424), 531);
+            // clamped by the row's right edge
+            assert_eq!(strip_left(547, 1.5, 0, 900, 424), 468);
+            // clamped by the row's left edge
+            assert_eq!(strip_left(547, 1.5, 540, 2560, 424), 540);
         }
     }
 
@@ -1468,14 +1546,10 @@ mod taskbar_strip {
         // Argus capsules() (argus-view-logic taskbar_layout.rs): the window
         // spans the full taskbar row (layout.height = row height), and
         // tall = min(px(30), height - px(4)), y = (height - tall) / 2.
-        let tall = px(scale, CAP_L).min(row_h - px(scale, 4.));
-        let y = (row_h - tall) / 2;
-        // Argus capsules(): one baseline for every run in the capsule,
-        // baseline = y + round((tall + cap(value_size)) / 2); Segoe UI's cap
-        // height is ~0.70 em. Each run then sits ascent above the baseline.
-        let value_size = kind_size(Kind::Value, scale);
-        let cap = 0.70 * value_size as f32;
-        let baseline = y + ((tall as f32 + cap) / 2.).round() as i32;
+        let tall = capsule_tall(row_h, scale);
+        let y = capsule_y(row_h, scale);
+        // One shared baseline for every run in the capsule (see baseline_y).
+        let baseline = baseline_y(row_h, scale);
         let gap = px(scale, GAP_L);
         let mut x = px(scale, MARGIN_L);
         for seg in seg_list {
@@ -1484,9 +1558,10 @@ mod taskbar_strip {
             let pill_pen = CreatePen(PS_NULL, 0, PILL_BG);
             let old_pen = SelectObject(hdc, pill_pen as *mut _);
             let old_brush = SelectObject(hdc, pill_brush as *mut _);
-            // GDI RoundRect with a null pen fills rows y..bottom-2: +1 so the
-            // painted capsule is exactly `tall` rows like Argus.
-            RoundRect(hdc, x, y, x + pw, y + tall + 1, tall, tall);
+            // GDI RoundRect with a null pen insets the painted edge by one
+            // pixel on the bottom and right: +1 on both so the painted capsule
+            // is exactly `tall` rows x `pw` columns like Argus.
+            RoundRect(hdc, x, y, x + pw + 1, y + tall + 1, tall, tall);
             SelectObject(hdc, old_brush);
             SelectObject(hdc, old_pen);
             DeleteObject(pill_brush as *mut _);
@@ -1497,9 +1572,9 @@ mod taskbar_strip {
                 // Argus paints the dot as an anti-aliased disc (logical radius
                 // 3.5, centred on the row centre); GDI Ellipse is aliased and
                 // reads smaller, so rasterise the coverage by hand over the pill.
-                // Measured against Argus on this display: disc centre sits at
-                // pixel centre (x+inside+r-0.5, row_h/2-0.5), i.e. rows 1398-1408.
-                let fcx = cx as f32 + dot as f32 / 2.0 - 0.5;
+                // Pixel-centre aligned (see dot_center_x): the anti-aliased
+                // footprint is exactly `dot` columns, rows 1398-1408 at 150%.
+                let fcx = dot_center_x(cx, scale);
                 let fcy = row_h as f32 / 2.0 - 0.5;
                 let rad = 3.5 * scale;
                 let ch = |c: COLORREF, sh: u32| ((c >> sh) & 0xFF) as f32;
@@ -1609,10 +1684,7 @@ mod taskbar_strip {
         // used here: once my capsule overlaps its window area the probe would
         // read my own pixels back and the window would oscillate.
         let left_x = if have_obs {
-            let vis = obs.right - px(scale, MARGIN_L);
-            (vis + px(scale, GAP_L) - px(scale, MARGIN_L))
-                .max(r.left)
-                .min(r.right - strip_w - 8)
+            strip_left(obs.right, scale, r.left, r.right, strip_w)
         } else {
             r.left + 8
         };
@@ -1664,7 +1736,6 @@ mod taskbar_strip {
                 let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let stats = &*(STATE.load(Ordering::Relaxed) as *const Stats);
-                let r = ps.rcPaint;
                 paint(hwnd, hdc, &segs(stats), scale());
                 EndPaint(hwnd, &mut ps);
                 0
@@ -1759,8 +1830,7 @@ mod win_tray {
         GetWindowLongPtrW, GWL_EXSTYLE, GWLP_WNDPROC, HMENU, LoadIconW,
         MF_STRING, SetWindowLongPtrW, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_NOZORDER, TrackPopupMenu, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW, WNDPROC,
+        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
     use crate::TrayAction;
