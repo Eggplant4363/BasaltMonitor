@@ -1780,12 +1780,23 @@ mod taskbar_strip {
     }
 
     /// Argus taskbar_draw.rs: names at Regular, values at the interface's
-    /// emphasis (Medium, weight 500 on Segoe UI Variable's axis).
+    /// emphasis (Medium, weight 500 on Segoe UI Variable's axis). The unit
+    /// shares the value's weight (Argus taskbar_layout.rs figure()/
+    /// figure_from(): the unit Run carries `value: true`), only its shade is
+    /// quieter — drawing it at the name's weight left "tok/s" a step lighter
+    /// than the interface's.
     fn kind_weight(kind: Kind) -> i32 {
         match kind {
-            Kind::Value => 500,
-            _ => 400,
+            Kind::Value | Kind::Unit => 500,
+            Kind::Name => 400,
         }
+    }
+
+    /// Which weight class a run belongs to, as Argus's `Run.value` flag: the
+    /// value's figures and its unit take the interface's emphasis; only the
+    /// name stays at Regular.
+    fn run_is_value(kind: Kind) -> bool {
+        !matches!(kind, Kind::Name)
     }
 
     /// Capsule height in physical rows (Argus capsules():
@@ -1901,7 +1912,23 @@ mod taskbar_strip {
         }
 
         #[test]
-        fn segs_have_three_pills_with_the_right_layout() {
+        #[test]
+    fn unit_runs_take_the_value_weight_like_argus() {
+        // Argus taskbar_layout.rs figure()/figure_from(): the unit Run carries
+        // value: true (interface emphasis, weight 500); only the name stays at
+        // Regular. Drawing the unit at the name's weight left "tok/s" a step
+        // lighter than the interface's.
+        assert!(!run_is_value(Kind::Name));
+        assert!(run_is_value(Kind::Value));
+        assert!(run_is_value(Kind::Unit));
+        assert_eq!(kind_weight(Kind::Name), 400);
+        assert_eq!(kind_weight(Kind::Value), 500);
+        assert_eq!(kind_weight(Kind::Unit), 500);
+        // The unit keeps its own smaller size (Argus px(12)).
+        assert!(kind_size(Kind::Unit, 1.5) < kind_size(Kind::Value, 1.5));
+    }
+
+    fn segs_have_three_pills_with_the_right_layout() {
             use std::sync::Mutex;
             let summary = Mutex::new(crate::Summary {
                 state: crate::State::Generating,
@@ -2744,7 +2771,7 @@ mod taskbar_strip {
         }
         let mut size = std::mem::zeroed::<SIZE>();
         for (i, (_, text, kind)) in seg.pieces.iter().enumerate() {
-            let value = *kind == Kind::Value;
+            let value = run_is_value(*kind);
             pw += if let Some(p) = painter() {
                 p.width(text, kind_size(*kind, scale) as f32, value)
             } else {
@@ -2847,7 +2874,7 @@ mod taskbar_strip {
                 if let Some(p) = painter() {
                     // DirectWrite runs: the interface's face, weight axis
                     // and gamma-corrected coverage (see mod dwrite).
-                    let value = *kind == Kind::Value;
+                    let value = run_is_value(*kind);
                     let adv = p.width(text, size as f32, value);
                     if let Some(mask) = p.mask(text, size as f32, value, cx as f32, baseline as f32) {
                         blend_mask(hdc, &mask, *color, p.gamma, p.contrast);
