@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.21";
+const VERSION: &str = "2.1.22";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -1257,7 +1257,7 @@ mod taskbar_strip {
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
         FillRect, GetDC, GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, PAINTSTRUCT,
-        PS_NULL, ReleaseDC, RoundRect,
+        PS_NULL, ReleaseDC, RoundRect, SetPixelV,
         SelectObject, SetBkMode, SetTextColor, TextOutW,
     };
     use windows_sys::Win32::Graphics::Gdi::TEXTMETRICW;
@@ -1492,14 +1492,35 @@ mod taskbar_strip {
             DeleteObject(pill_brush as *mut _);
             DeleteObject(pill_pen as *mut _);
             let mut cx = x + px(scale, INSIDE_L);
-            let cy = row_h / 2; // Argus dot centre = row centre (24 of 48)
             if let Some(dot_c) = seg.dot {
                 let dot = px(scale, DOT_L);
-                let dot_brush = CreateSolidBrush(dot_c);
-                let old_dot = SelectObject(hdc, dot_brush as *mut _);
-                Ellipse(hdc, cx, cy - dot / 2, cx + dot, cy + dot / 2);
-                SelectObject(hdc, old_dot);
-                DeleteObject(dot_brush as *mut _);
+                // Argus paints the dot as an anti-aliased disc (logical radius
+                // 3.5, centred on the row centre); GDI Ellipse is aliased and
+                // reads smaller, so rasterise the coverage by hand over the pill.
+                // Measured against Argus on this display: disc centre sits at
+                // pixel centre (x+inside+r-0.5, row_h/2-0.5), i.e. rows 1398-1408.
+                let fcx = cx as f32 + dot as f32 / 2.0 - 0.5;
+                let fcy = row_h as f32 / 2.0 - 0.5;
+                let rad = 3.5 * scale;
+                let ch = |c: COLORREF, sh: u32| ((c >> sh) & 0xFF) as f32;
+                let (db, dg, dr) = (ch(dot_c, 0), ch(dot_c, 8), ch(dot_c, 16));
+                let (pb, pg, pr) = (ch(PILL_BG, 0), ch(PILL_BG, 8), ch(PILL_BG, 16));
+                let y0 = (fcy - rad - 1.0).floor() as i32;
+                let y1 = (fcy + rad + 1.0).ceil() as i32;
+                let x0 = (fcx - rad - 1.0).floor() as i32;
+                let x1 = (fcx + rad + 1.0).ceil() as i32;
+                for py in y0..=y1 {
+                    for pxx in x0..=x1 {
+                        let dx = pxx as f32 + 0.5 - fcx;
+                        let dy = py as f32 + 0.5 - fcy;
+                        let cov = (rad - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+                        if cov > 0.0 {
+                            let mix = |d: f32, p: f32| (d * cov + p * (1.0 - cov)).round() as u32;
+                            let color = mix(db, pb) | (mix(dg, pg) << 8) | (mix(dr, pr) << 16);
+                            SetPixelV(hdc, pxx, py, color);
+                        }
+                    }
+                }
                 cx += dot + gap;
             }
             for (i, (color, text, kind)) in seg.pieces.iter().enumerate() {
