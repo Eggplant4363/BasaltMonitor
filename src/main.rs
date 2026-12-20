@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.20";
+const VERSION: &str = "2.1.21";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -1255,14 +1255,13 @@ mod taskbar_strip {
     use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-        CreateSolidBrush, DeleteDC, DeleteObject, DIB_RGB_COLORS, Ellipse, EndPaint, FillRect,
-        BI_RGB, PS_NULL, SRCCOPY,
-        GetDC, GetTextExtentPoint32W, InvalidateRect, PAINTSTRUCT, ReleaseDC, RoundRect,
+        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
+        FillRect, GetDC, GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, PAINTSTRUCT,
+        PS_NULL, ReleaseDC, RoundRect,
         SelectObject, SetBkMode, SetTextColor, TextOutW,
     };
+    use windows_sys::Win32::Graphics::Gdi::TEXTMETRICW;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::Graphics::Gdi::BITMAPINFO;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::Shell::{SHAppBarMessage, APPBARDATA};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1471,6 +1470,12 @@ mod taskbar_strip {
         // tall = min(px(30), height - px(4)), y = (height - tall) / 2.
         let tall = px(scale, CAP_L).min(row_h - px(scale, 4.));
         let y = (row_h - tall) / 2;
+        // Argus capsules(): one baseline for every run in the capsule,
+        // baseline = y + round((tall + cap(value_size)) / 2); Segoe UI's cap
+        // height is ~0.70 em. Each run then sits ascent above the baseline.
+        let value_size = kind_size(Kind::Value, scale);
+        let cap = 0.70 * value_size as f32;
+        let baseline = y + ((tall as f32 + cap) / 2.).round() as i32;
         let gap = px(scale, GAP_L);
         let mut x = px(scale, MARGIN_L);
         for seg in seg_list {
@@ -1487,7 +1492,7 @@ mod taskbar_strip {
             DeleteObject(pill_brush as *mut _);
             DeleteObject(pill_pen as *mut _);
             let mut cx = x + px(scale, INSIDE_L);
-            let cy = y + tall / 2;
+            let cy = row_h / 2; // Argus dot centre = row centre (24 of 48)
             if let Some(dot_c) = seg.dot {
                 let dot = px(scale, DOT_L);
                 let dot_brush = CreateSolidBrush(dot_c);
@@ -1501,9 +1506,11 @@ mod taskbar_strip {
                 let size = kind_size(*kind, scale);
                 let font = make_font(size, kind_weight(*kind));
                 let old_font = SelectObject(hdc, font);
+                let mut tm = std::mem::zeroed::<TEXTMETRICW>();
+                GetTextMetricsW(hdc, &mut tm);
                 SetTextColor(hdc, *color);
                 let tw = w(text);
-                TextOutW(hdc, cx, y + (tall - size) / 2, tw.as_ptr(), tw.len() as i32 - 1);
+                TextOutW(hdc, cx, baseline - tm.tmAscent, tw.as_ptr(), tw.len() as i32 - 1);
                 let mut sz = std::mem::zeroed::<SIZE>();
                 GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut sz);
                 SelectObject(hdc, old_font);
@@ -1515,59 +1522,6 @@ mod taskbar_strip {
             }
             x += pw + gap;
         }
-    }
-
-    /// Rightmost pixel inside `obs` that matches the capsule background
-    /// (#343537 +/- 10): other tray widgets keep transparent padding inside
-    /// their window rect, so the window right edge overstates the visible
-    /// extent and leaves a wide gap. Falls back to the window right edge.
-    unsafe fn visible_right(screen: *mut std::ffi::c_void, obs: &RECT) -> i32 {
-        let wdt = obs.right - obs.left;
-        let hgt = obs.bottom - obs.top;
-        if wdt <= 0 || hgt <= 0 {
-            return obs.right;
-        }
-        let mem = CreateCompatibleDC(screen);
-        let mut bmi = std::mem::zeroed::<BITMAPINFO>();
-        bmi.bmiHeader.biSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = wdt;
-        bmi.bmiHeader.biHeight = -hgt; // top-down
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32; // stride = width * 4, indexable as u32
-        bmi.bmiHeader.biCompression = BI_RGB;
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if dib.is_null() || bits.is_null() {
-            DeleteDC(mem);
-            return obs.right;
-        }
-        let old = SelectObject(mem, dib);
-        BitBlt(mem, 0, 0, wdt, hgt, screen, obs.left, obs.top, SRCCOPY);
-        let px32 = bits as *mut u32;
-        // Rightmost capsule pixel over ALL rows: taking the last row with a hit
-        // would read only the narrow bottom arc of the rounded corner.
-        let mut found: i32 = -1;
-        let mut y = 0;
-        while y < hgt {
-            let mut x = wdt - 1;
-            while x >= 0 {
-                let c = *px32.add(y as usize * wdt as usize + x as usize);
-                let (b, g, r) = ((c & 0xFF) as u32, ((c >> 8) & 0xFF) as u32, ((c >> 16) & 0xFF) as u32);
-                if r.abs_diff(0x34) <= 10 && g.abs_diff(0x35) <= 10 && b.abs_diff(0x37) <= 10 {
-                    let hit = obs.left + x;
-                    if hit > found {
-                        found = hit;
-                    }
-                    break;
-                }
-                x -= 1;
-            }
-            y += 1;
-        }
-        SelectObject(mem, old);
-        DeleteObject(dib);
-        DeleteDC(mem);
-        if found < 0 { obs.right } else { found }
     }
 
     unsafe fn reposition(hwnd: HWND, stats: &Stats) {
@@ -1628,11 +1582,13 @@ mod taskbar_strip {
         }
         // Keep one capsule-gap between the visible right edge of the other
         // widget and my first pill; the transparent padding of its window may
-        // be overlapped freely.
+        // be overlapped freely. Argus lays its capsules out as
+        // px(8) + capsules + px(8) (capsules(), MARGIN_L = 8 logical), so its
+        // visible right edge is window.right - px(8). A screen probe cannot be
+        // used here: once my capsule overlaps its window area the probe would
+        // read my own pixels back and the window would oscillate.
         let left_x = if have_obs {
-            let screen = GetDC(std::ptr::null_mut());
-            let vis = visible_right(screen, &obs);
-            ReleaseDC(std::ptr::null_mut(), screen);
+            let vis = obs.right - px(scale, MARGIN_L);
             (vis + px(scale, GAP_L) - px(scale, MARGIN_L))
                 .max(r.left)
                 .min(r.right - strip_w - 8)
