@@ -1569,7 +1569,7 @@ fn setup_fonts(ctx: &egui::Context, weight: Weight) {
 /// event loop, GL context or window style with the HUD.
 #[cfg(windows)]
 mod taskbar_strip {
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -1578,8 +1578,9 @@ mod taskbar_strip {
         CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC, GetDIBits,
         GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, PAINTSTRUCT, PS_NULL, ReleaseDC,
         DeleteDC, RoundRect, SetDIBits, SetPixelV,
-        SelectObject, SetBkMode, SetTextColor, TextOutW,
+        SelectObject, SetBkMode, SetTextColor, ScreenToClient, TextOutW,
     };
+    use windows_sys::Win32::Foundation::{HINSTANCE, POINT};
     use windows_sys::Win32::Graphics::Gdi::TEXTMETRICW;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
@@ -1587,13 +1588,14 @@ mod taskbar_strip {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
         GetMessageW,
-        PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
-        TranslateMessage, KillTimer, MoveWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, WNDCLASSEXW, HTTRANSPARENT, FindWindowW, GetWindow, GetWindowRect,
-        IsWindowVisible, GW_CHILD, GW_HWNDNEXT,
+        RegisterClassExW, SetLayeredWindowAttributes, SetTimer, ShowWindow,
+        TranslateMessage, KillTimer, MoveWindow,
+        WNDCLASSEXW, HTTRANSPARENT, GetWindowRect,
+        IsWindow, IsWindowVisible, WindowFromPoint, FindWindowW, SetParent,
+        GetWindowLongW, SetWindowLongW, GWL_STYLE, SetWindowPos,
+        WS_CHILD, WS_EX_NOPARENTNOTIFY, HWND_MESSAGE,
         LWA_COLORKEY, SW_HIDE, SW_SHOW, WM_DESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
 
     /// Color-key background color: pixels painted this color show the desktop.
@@ -1643,6 +1645,88 @@ mod taskbar_strip {
     pub(crate) static SHOW_PP: AtomicBool = AtomicBool::new(true);
     pub(crate) static SHOW_TG: AtomicBool = AtomicBool::new(true);
     static SHOWN: AtomicBool = AtomicBool::new(false);
+
+    /// Taskbar host (Shell_TrayWnd) the strip window is parented to, and the
+    /// strip window itself: both tracked so the message-only watchdog can
+    /// re-attach after an explorer restart kills our child window, Argus-style.
+    static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+    static STRIP_HWND: AtomicUsize = AtomicUsize::new(0);
+    static INST_HWND: AtomicUsize = AtomicUsize::new(0);
+    static CNAME_PTR: AtomicUsize = AtomicUsize::new(0);
+
+    /// Watchdog decision: re-create the strip window when it is gone and a
+    /// taskbar host exists to parent it under.
+    fn watchdog_recreate(strip_alive: bool, tray_present: bool) -> bool {
+        tray_present && !strip_alive
+    }
+
+    /// Create the strip window as a child of the taskbar host. Living inside
+    /// Shell_TrayWnd (like Argus) means the row's visual layer carries us:
+    /// Start-menu promotion of the row cannot cover us and taskbar moves or
+    /// auto-hide carry us along.
+    unsafe fn create_strip(hinst: HINSTANCE, cname: *const u16) -> HWND {
+        let tray = FindWindowW(w("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        if tray.is_null() {
+            return std::ptr::null_mut();
+        }
+        // Win11 refuses WS_EX_LAYERED on a WS_CHILD window created across the
+        // process boundary, so create the layered top-level first (the form
+        // that works) and convert it into a tray child afterwards.
+        let hwnd = CreateWindowExW(
+            (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY) as u32,
+            cname,
+            std::ptr::null(),
+            0x80000000, /* WS_POPUP */
+            0,
+            0,
+            1,
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            crate::log::error("taskbar strip: top-level create failed");
+            return hwnd;
+        }
+        let layered_ok = SetLayeredWindowAttributes(hwnd, KEY, 0, LWA_COLORKEY);
+        let st = GetWindowLongW(hwnd, GWL_STYLE) as i32;
+        SetWindowLongW(hwnd, GWL_STYLE, (st & !i32::MIN) | WS_CHILD as i32);
+        let parented = SetParent(hwnd, tray);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            0x0024, /* SWP_FRAMECHANGED | SWP_NOACTIVATE */
+        );
+        crate::log::info(&format!(
+            "dbg create_strip: hwnd={hwnd:?} layered_ok={layered_ok} parented={parented:?}"
+        ));
+        if parented.is_null() && tray as isize != 0 {
+            // conversion failed; fall back to a plain top-level window
+            SetWindowLongW(hwnd, GWL_STYLE, (st & !(WS_CHILD as i32)) | i32::MIN);
+        }
+        SetTimer(hwnd, 1, 1000, None);
+        TRAY_HWND.store(tray as usize, Ordering::Relaxed);
+        STRIP_HWND.store(hwnd as usize, Ordering::Relaxed);
+        SHOWN.store(false, Ordering::Relaxed);
+        hwnd
+    }
+
+    /// Whether a tray child window counts as a left-side obstacle on the row:
+    /// real width, on the left half, vertically overlapping the taskbar row.
+    fn obstacle_qualifies(cr: &RECT, row: &RECT) -> bool {
+        cr.right > cr.left
+            && (cr.right - cr.left) * 5 < (row.right - row.left) * 3
+            && cr.right <= (row.left + row.right) / 2
+            && cr.bottom > row.top
+            && cr.top < row.bottom
+    }
+
     static STATE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
     static SUMMARY: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -1843,6 +1927,64 @@ mod taskbar_strip {
             assert_eq!(segs[2].pieces[0].1, "TG");
             assert_eq!(segs[2].pieces[1].1, "56");
             assert_eq!(segs[2].pieces[2].1, "tok/s");
+        }
+
+        #[test]
+        fn watchdog_recreate_only_when_strip_gone_and_host_present() {
+            assert!(watchdog_recreate(false, true));
+            assert!(!watchdog_recreate(true, true));
+            assert!(!watchdog_recreate(false, false));
+            assert!(!watchdog_recreate(true, false));
+        }
+
+        #[test]
+        fn obstacle_qualifies_filters_tray_children() {
+            let row = RECT {
+                left: 0,
+                top: 1368,
+                right: 2560,
+                bottom: 1440,
+            };
+            // Argus-style widget on the left half: an obstacle.
+            let widget = RECT {
+                left: 6,
+                top: 1368,
+                right: 524,
+                bottom: 1440,
+            };
+            assert!(obstacle_qualifies(&widget, &row));
+            // Full-width infrastructure window: not an obstacle.
+            let full = RECT {
+                left: 0,
+                top: 1368,
+                right: 2560,
+                bottom: 1440,
+            };
+            assert!(!obstacle_qualifies(&full, &row));
+            // Right-half tray cluster: not a left-side obstacle.
+            let right_side = RECT {
+                left: 1906,
+                top: 1368,
+                right: 2560,
+                bottom: 1440,
+            };
+            assert!(!obstacle_qualifies(&right_side, &row));
+            // Degenerate empty window.
+            let empty = RECT {
+                left: 100,
+                top: 1368,
+                right: 100,
+                bottom: 1440,
+            };
+            assert!(!obstacle_qualifies(&empty, &row));
+            // Off-row window.
+            let above = RECT {
+                left: 10,
+                top: 900,
+                right: 300,
+                bottom: 1000,
+            };
+            assert!(!obstacle_qualifies(&above, &row));
         }
 
         #[test]
@@ -2859,6 +3001,12 @@ mod taskbar_strip {
     }
 
     unsafe fn reposition(hwnd: HWND, stats: &Stats) {
+        let tray_stored = TRAY_HWND.load(Ordering::Relaxed);
+        if tray_stored == 0 || IsWindow(tray_stored as HWND) == 0 {
+            // The taskbar host died (explorer restart); the message-only
+            // watchdog re-creates us under the fresh host on its next tick.
+            return;
+        }
         let mut abd = std::mem::zeroed::<APPBARDATA>();
         abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
         if SHAppBarMessage(5, &mut abd) == 0 {
@@ -2907,33 +3055,37 @@ mod taskbar_strip {
         ReleaseDC(hwnd, hdc);
         // Other taskbar widgets live as children of Shell_TrayWnd, so top-level
         // enumeration cannot see them. Walk the tray child chain every tick and
-        // keep clear of any visible widget on the left half of the row; full-width
-        // infrastructure windows and center/right clusters are not obstacles.
+        // Hit-test the row instead of walking window trees: other widgets
+        // live anywhere in the shell tree (tray children, XAML islands, ...)
+        // and that tree reshuffles while the Start menu or tray flyout is
+        // open, or even after widgets recreate themselves. WindowFromPoint
+        // sees what is actually drawn; our own strip is WS_EX_TRANSPARENT, so
+        // hit-tests never read our pixels back and placement cannot
+        // oscillate. Full-width shell infrastructure fails obstacle_qualifies,
+        // so only real widgets on the left half of the row count as obstacles.
+        let row_mid_y = (r.top + r.bottom) / 2;
+        let center = (r.left + r.right) / 2;
         let mut obs = std::mem::zeroed::<RECT>();
         let mut have_obs = false;
         let mut blocked = r.left;
-        let tray_cls = w("Shell_TrayWnd");
-        let tray = FindWindowW(tray_cls.as_ptr(), std::ptr::null());
-        if !tray.is_null() {
-            let center = (r.left + r.right) / 2;
-            let mut child = GetWindow(tray, GW_CHILD);
-            while !child.is_null() {
+        let mut probe_x = r.left + 4;
+        while probe_x <= center {
+            let hit = WindowFromPoint(POINT {
+                x: probe_x,
+                y: row_mid_y,
+            });
+            if !hit.is_null() && IsWindowVisible(hit) != 0 {
                 let mut cr = std::mem::zeroed::<RECT>();
-                if GetWindowRect(child, &mut cr) != 0
-                    && IsWindowVisible(child) != 0
-                    && cr.right > cr.left
-                    && (cr.right - cr.left) * 5 < (r.right - r.left) * 3
-                    && cr.right <= center
-                    && cr.bottom > r.top
-                    && cr.top < r.bottom
+                if GetWindowRect(hit, &mut cr) != 0
+                    && obstacle_qualifies(&cr, &r)
                     && cr.right > blocked
                 {
                     blocked = cr.right;
                     obs = cr;
                     have_obs = true;
                 }
-                child = GetWindow(child, GW_HWNDNEXT);
             }
+            probe_x += 4;
         }
         // Keep one capsule-gap between the visible right edge of the other
         // widget and my first pill; the transparent padding of its window may
@@ -2957,22 +3109,35 @@ mod taskbar_strip {
             ShowWindow(hwnd, SW_SHOW);
             SHOWN.store(true, Ordering::Relaxed);
         }
-        MoveWindow(hwnd, x, y, strip_w, strip_h, 1);
-        // Re-assert topmost: other taskbar overlays may jump above us otherwise.
-        SetWindowPos(
-            hwnd,
-            (-1isize) as HWND,
-            0,
-            0,
-            0,
-            0,
-            (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as u32,
-        );
+        // Child of the taskbar host: positions are tray-client relative.
+        let mut pt = POINT { x, y };
+        ScreenToClient(tray_stored as HWND, &mut pt);
+        MoveWindow(hwnd, pt.x, pt.y, strip_w, strip_h, 1);
     }
-
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_TIMER => {
+                if wp == 2 {
+                    // Message-only watchdog: repairs the strip window when the
+                    // taskbar host restarts, and follows a host handle change.
+                    let current = FindWindowW(w("Shell_TrayWnd").as_ptr(), std::ptr::null());
+                    let strip = STRIP_HWND.load(Ordering::Relaxed) as HWND;
+                    let alive = !strip.is_null() && IsWindow(strip) != 0;
+                    if watchdog_recreate(alive, !current.is_null()) {
+                        let hinst: HINSTANCE =
+                            INST_HWND.load(Ordering::Relaxed) as *mut std::ffi::c_void;
+                        let cname = CNAME_PTR.load(Ordering::Relaxed) as *const u16;
+                        if !create_strip(hinst, cname).is_null() {
+                            crate::log::info("taskbar strip: re-attached after host change");
+                        }
+                    } else if alive && !current.is_null()
+                        && current as usize != TRAY_HWND.load(Ordering::Relaxed)
+                    {
+                        SetParent(strip, current);
+                        TRAY_HWND.store(current as usize, Ordering::Relaxed);
+                    }
+                    return 0;
+                }
                 if !ENABLED.load(Ordering::Relaxed) {
                     if SHOWN.load(Ordering::Relaxed) {
                         ShowWindow(hwnd, SW_HIDE);
@@ -3001,7 +3166,9 @@ mod taskbar_strip {
             }
             WM_NCHITTEST => HTTRANSPARENT as LRESULT,
             WM_DESTROY => {
-                PostQuitMessage(0);
+                // The strip window may die with the taskbar host; the loop
+                // stays alive on the message-only window so the watchdog can
+                // re-attach. Never post quit from here.
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -3027,31 +3194,37 @@ mod taskbar_strip {
             crate::log::error("taskbar strip: class register failed");
             return;
         }
-        let hwnd = CreateWindowExW(
-            (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
-                | WS_EX_NOACTIVATE) as u32,
+        INST_HWND.store(hinst as usize, Ordering::Relaxed);
+        CNAME_PTR.store(cname.as_ptr() as usize, Ordering::Relaxed);
+        // Message-only window keeps this thread's message loop alive even when
+        // the strip child window dies with the taskbar host.
+        let msgonly = CreateWindowExW(
+            0,
             cname.as_ptr(),
             std::ptr::null(),
-            WS_POPUP,
+            0,
             0,
             0,
             1,
             1,
-            std::ptr::null_mut(),
+            HWND_MESSAGE,
             std::ptr::null_mut(),
             hinst,
             std::ptr::null_mut(),
         );
-        if hwnd.is_null() {
-            crate::log::error("taskbar strip: window create failed");
-            return;
+        if !msgonly.is_null() {
+            SetTimer(msgonly, 2, 1000, None);
         }
-        SetLayeredWindowAttributes(hwnd, KEY, 0, LWA_COLORKEY);
+        let hwnd = create_strip(hinst, cname.as_ptr());
+        if hwnd.is_null() {
+            // No taskbar yet (rare at boot); the watchdog attaches on its
+            // next tick once a host exists.
+            crate::log::info("taskbar strip: no taskbar host at start, watchdog will attach");
+        }
         let mut msg = std::mem::zeroed::<windows_sys::Win32::UI::WindowsAndMessaging::MSG>();
         let stats = Box::new(Stats::new());
         STATE.store(Box::into_raw(stats) as *mut (), Ordering::Relaxed);
         SUMMARY.store(Arc::into_raw(summary) as *mut (), Ordering::Relaxed);
-        SetTimer(hwnd, 1, 1000, None);
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&mut msg);
             DispatchMessageW(&mut msg);
