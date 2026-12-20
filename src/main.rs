@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.19";
+const VERSION: &str = "2.1.20";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -1466,10 +1466,10 @@ mod taskbar_strip {
         FillRect(hdc, &cr, key_brush);
         DeleteObject(key_brush as *mut _);
         SetBkMode(hdc, 1); // TRANSPARENT
-        // Calibrated against the running Argus 0.9.1 at 150%: its capsule
-        // reads 35 rows solid-equivalent (1386-1420 on a 72 px row); GDI
-        // RoundRect here renders tall-1 solid rows, hence the +1.
-        let tall = px(scale, CAP_L).min(row_h - px(scale, 6.)) + 1;
+        // Argus capsules() (argus-view-logic taskbar_layout.rs): the window
+        // spans the full taskbar row (layout.height = row height), and
+        // tall = min(px(30), height - px(4)), y = (height - tall) / 2.
+        let tall = px(scale, CAP_L).min(row_h - px(scale, 4.));
         let y = (row_h - tall) / 2;
         let gap = px(scale, GAP_L);
         let mut x = px(scale, MARGIN_L);
@@ -1479,7 +1479,9 @@ mod taskbar_strip {
             let pill_pen = CreatePen(PS_NULL, 0, PILL_BG);
             let old_pen = SelectObject(hdc, pill_pen as *mut _);
             let old_brush = SelectObject(hdc, pill_brush as *mut _);
-            RoundRect(hdc, x, y, x + pw, y + tall, tall, tall);
+            // GDI RoundRect with a null pen fills rows y..bottom-2: +1 so the
+            // painted capsule is exactly `tall` rows like Argus.
+            RoundRect(hdc, x, y, x + pw, y + tall + 1, tall, tall);
             SelectObject(hdc, old_brush);
             SelectObject(hdc, old_pen);
             DeleteObject(pill_brush as *mut _);
@@ -1542,7 +1544,9 @@ mod taskbar_strip {
         let old = SelectObject(mem, dib);
         BitBlt(mem, 0, 0, wdt, hgt, screen, obs.left, obs.top, SRCCOPY);
         let px32 = bits as *mut u32;
-        let mut found = obs.right;
+        // Rightmost capsule pixel over ALL rows: taking the last row with a hit
+        // would read only the narrow bottom arc of the rounded corner.
+        let mut found: i32 = -1;
         let mut y = 0;
         while y < hgt {
             let mut x = wdt - 1;
@@ -1550,7 +1554,10 @@ mod taskbar_strip {
                 let c = *px32.add(y as usize * wdt as usize + x as usize);
                 let (b, g, r) = ((c & 0xFF) as u32, ((c >> 8) & 0xFF) as u32, ((c >> 16) & 0xFF) as u32);
                 if r.abs_diff(0x34) <= 10 && g.abs_diff(0x35) <= 10 && b.abs_diff(0x37) <= 10 {
-                    found = obs.left + x;
+                    let hit = obs.left + x;
+                    if hit > found {
+                        found = hit;
+                    }
                     break;
                 }
                 x -= 1;
@@ -1560,7 +1567,7 @@ mod taskbar_strip {
         SelectObject(mem, old);
         DeleteObject(dib);
         DeleteDC(mem);
-        found
+        if found < 0 { obs.right } else { found }
     }
 
     unsafe fn reposition(hwnd: HWND, stats: &Stats) {
@@ -1584,7 +1591,7 @@ mod taskbar_strip {
             }
             return;
         }
-        let strip_h = th.min(44);
+        let strip_h = th;
         let hdc = GetDC(hwnd);
         let scale = scale();
         let strip_w = measure(hdc, &segs(stats), scale);
