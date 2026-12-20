@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.23";
+const VERSION: &str = "2.1.24";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -618,6 +618,9 @@ struct Config {
     weight: Weight,
     #[serde(default = "default_taskbar_stats")]
     taskbar_stats: bool,
+    /// Keep the main window hidden on start (tray + taskbar strip only).
+    #[serde(default)]
+    hud_hidden: bool,
     autostart: bool,
 }
 
@@ -637,6 +640,7 @@ impl Default for Config {
             skin: SkinMode::default(),
             weight: Weight::default(),
             taskbar_stats: true,
+            hud_hidden: false,
             autostart: false,
         }
     }
@@ -1961,6 +1965,8 @@ struct App {
     tray_rx: Option<std::sync::mpsc::Receiver<TrayAction>>,
     /// HUD hidden via the tray menu (taskbar button is gone).
     hud_hidden: bool,
+    /// Whether the startup hide command was already sent (one-shot).
+    hidden_applied: bool,
     /// Cached Windows theme light flag used by SkinMode::System.
     theme_light: bool,
     /// Throttle for periodic theme re-reads.
@@ -2031,7 +2037,8 @@ impl App {
         let k_apply = cfg.font_size / BASE_FONT;
         Self {
             tray_rx: None,
-            hud_hidden: false,
+            hud_hidden: cfg.hud_hidden,
+            hidden_applied: false,
             theme_light: false,
             last_theme_poll: std::time::Instant::now(),
             summary,
@@ -3021,6 +3028,12 @@ impl App {
                         .unwrap_or(Pos2::new(self.cfg.x, self.cfg.y));
                     let anchor = outer_min.to_vec2()
                         + Vec2::new(16.0 * self.scale(), 40.0 * self.scale());
+                    if self.hud_hidden {
+                        self.hud_hidden = false;
+                        self.cfg.hud_hidden = false;
+                        save_config(&self.cfg);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    }
                     log::info("panel opened (tray)");
                     self.open_panel(ctx, anchor);
                 }
@@ -3031,6 +3044,8 @@ impl App {
                 }
                 TrayAction::ToggleVisible => {
                     self.hud_hidden = !self.hud_hidden;
+                    self.cfg.hud_hidden = self.hud_hidden;
+                    save_config(&self.cfg);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hud_hidden));
                     ctx.request_repaint();
                     log::info(&format!(
@@ -3112,6 +3127,11 @@ impl eframe::App for App {
         self.refresh_theme(false);
         #[cfg(windows)]
         self.keep_taskbar_hidden(_frame);
+        if self.hud_hidden && !self.hidden_applied {
+            self.hidden_applied = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            log::info("hud hidden at start (config hud_hidden)");
+        }
         let s = self.summary.lock().unwrap().clone();
         // Watchdog: if the poller thread stops storing values the card would
         // silently freeze on stale metrics; warn (throttled) and keep the UI
@@ -3723,6 +3743,7 @@ mod tests {
             skin: SkinMode::Light,
             weight: Weight::Bold,
             taskbar_stats: true,
+            hud_hidden: false,
             autostart: true,
         };
         let s = serde_json::to_string(&c).unwrap();
