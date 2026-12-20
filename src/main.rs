@@ -5,9 +5,10 @@
 // always-on-top card showing PP (prompt processing) and TG (token generation)
 // rates, engine state, model name, and GPU utilisation / temperature.
 //
-// The card is configurable at runtime: server host/port, UI font size and a
-// dark / light skin. Settings live in the config file next to the window
-// position. Right-click the card for the menu (including 设置).
+// The card is configurable at runtime through one unified settings panel
+// (gear icon, right-click on the card, tray menu or F2): server address,
+// font size / weight, skins, autostart, taskbar strip and main-window
+// visibility. Settings live in the config file next to the window position.
 //
 // Dependencies: none at runtime beyond the OS display server.
 // License: MIT.
@@ -21,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const VERSION: &str = "2.1.24";
+// Single source of truth for the version (spec §5.5): Cargo.toml. The NSIS
+// installer reads the same value via packaging/make-installer.ps1
+// (-DAPP_VERSION), so binary, crate and installer can never drift apart.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_READ: i64 = 512;
 
@@ -940,11 +944,11 @@ fn card_height(off: bool, s: &Summary, k: f32) -> f32 {
 }
 
 /// Unified panel height: two paddings, two action rows, two hairline
-/// separators, three settings rows and the footer action row. Kept in one
+/// separators, seven settings rows and the footer action row. Kept in one
 /// place so the window size and the painting code cannot drift.
 fn panel_height(k: f32) -> f32 {
     let sep_h = 2.0 * SPACE_XS * k + 1.0;
-    2.0 * MENU_ROW_H * k + 6.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
+    2.0 * MENU_ROW_H * k + 7.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
         + 2.0 * SPACE_S * k
 }
 
@@ -969,6 +973,240 @@ fn parse_port_text(text: &str) -> Option<u16> {
         return None;
     }
     t.parse::<u16>().ok().filter(|&v| v > 0)
+}
+
+// ------------------------------------------------------------------ Pure decision helpers
+//
+// Small pure functions extracted from the Win32/egui glue so the state
+// machines behind F1/F2/F4/F5/F6/F11/F14 can be table-driven unit tested
+// without a window, a registry or a network. The glue code calls them;
+// nothing here touches the platform.
+
+/// Visibility intent for the one HUD window (spec F4/F5). Every entry
+/// point (startup config, tray menu, panel switch, --settings) expresses
+/// one of these; `decide_vis` turns it into a target plus the Win32
+/// command, and the single App setter applies mirror + config + Win32 +
+/// egui + log in one place so the copies can never disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisIntent {
+    /// User asked to see the window.
+    Show,
+    /// User asked to hide it.
+    Hide,
+    /// User asked to flip what they see; the target comes from the
+    /// window's real visibility, never from a mirror.
+    Toggle,
+}
+
+/// Win32 Show/Hide command decided for the real window. `None` means the
+/// window already is in the wanted state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Win32Vis {
+    Show,
+    Hide,
+}
+
+/// Pure visibility decision core: (window's real visibility, intent) ->
+/// (new mirrored hidden flag, Win32 command). The App-side mirror is
+/// deliberately not an input: the v2.1.24 desync came from trusting it.
+pub fn decide_vis(actual_visible: bool, intent: VisIntent) -> (bool, Option<Win32Vis>) {
+    match intent {
+        VisIntent::Show => (false, if actual_visible { None } else { Some(Win32Vis::Show) }),
+        VisIntent::Hide => (true, if actual_visible { Some(Win32Vis::Hide) } else { None }),
+        VisIntent::Toggle => {
+            let new_hidden = actual_visible;
+            (
+                new_hidden,
+                Some(if new_hidden { Win32Vis::Hide } else { Win32Vis::Show }),
+            )
+        }
+    }
+}
+
+/// Pure keyboard dispatch (spec F14): Escape closes the panel or quits;
+/// F2 toggles the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    ClosePanel,
+    OpenPanel,
+    Quit,
+}
+
+pub fn key_action(key: egui::Key, panel_open: bool) -> Option<KeyAction> {
+    match key {
+        egui::Key::Escape => Some(if panel_open {
+            KeyAction::ClosePanel
+        } else {
+            KeyAction::Quit
+        }),
+        egui::Key::F2 => Some(if panel_open {
+            KeyAction::ClosePanel
+        } else {
+            KeyAction::OpenPanel
+        }),
+        _ => None,
+    }
+}
+
+/// Pure CLI parse (spec F11): flags are order independent, unknown
+/// arguments are ignored, and version/help/reset exit without touching
+/// the single-instance lock.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CliFlags {
+    pub version: bool,
+    pub help: bool,
+    pub reset: bool,
+    pub settings: bool,
+}
+
+pub fn parse_cli(args: &[String]) -> CliFlags {
+    let mut f = CliFlags::default();
+    for a in args {
+        match a.as_str() {
+            "--version" | "-V" => f.version = true,
+            "--help" | "-h" => f.help = true,
+            "--reset" => f.reset = true,
+            "--settings" => f.settings = true,
+            _ => {}
+        }
+    }
+    f
+}
+
+/// Help text (spec F11): printed by --help/-h. Kept pure so a test can
+/// assert the documented surface stays in sync with the features.
+pub fn help_text(config_dir: &str) -> String {
+    format!(
+        "用法: basalt-monitor [--version] [--reset] [--settings]\n\
+         Basalt prefill / decode 吞吐悬浮小组件。\n\
+         \n\
+         卡片置顶显示 PP / TG 速率、引擎状态、模型名与 GPU 信息；\n\
+         拖动卡片移动位置，点图钉切换窗口置顶。\n\
+         \n\
+         打开设置面板：点卡片齿轮、右键卡片、按 F2，或托盘菜单\n\
+         「打开设置」。面板内可调整：置顶、位置、服务地址、字体大小、\n\
+         字重、皮肤（深色 / 浅色 / 跟随系统）、开机启动、任务栏条、\n\
+         主窗口显隐。Esc 关闭面板（面板未开时退出程序）。\n\
+         托盘：右键图标弹出菜单，双击图标打开设置面板。\n\
+         \n\
+         --settings  启动时直接打开设置面板（测试/排障用）\n\
+         --reset     清除保存的配置后退出\n\
+         -V, --version  打印版本号\n\
+         -h, --help     显示本帮助\n\
+         \n\
+         配置: {}/basalt-monitor.json（位置、置顶、地址、字体、字重、\n\
+         皮肤、开机启动、任务栏条、主窗口显隐）",
+        config_dir
+    )
+}
+
+/// First-run placement (spec F1): top-right of the monitor, 40 pt right
+/// margin, 60 pt top offset, never negative.
+pub fn top_right_pos(monitor: Vec2, card_w: f32) -> (f32, f32) {
+    ((monitor.x - card_w - 40.0).max(0.0), 60.0)
+}
+
+/// Panel anchor clamp (spec F2): keep the panel surface fully on the
+/// monitor; a panel bigger than the monitor sits at 0 rather than negative.
+pub fn clamp_anchor(pos: Vec2, size: Vec2, monitor: Vec2) -> Vec2 {
+    Vec2::new(
+        pos.x.clamp(0.0, (monitor.x - size.x).max(0.0)),
+        pos.y.clamp(0.0, (monitor.y - size.y).max(0.0)),
+    )
+}
+
+/// Clamp the union origin so the whole painted window (card + panel) fits
+/// on the monitor. Clamping only the panel anchor let the card hang off a
+/// monitor edge: the union min is not the anchor, and a saved card position
+/// near the right border pushed the union past the screen.
+pub fn clamp_union_origin(origin: Vec2, size: Vec2, monitor: Vec2) -> Vec2 {
+    let max = (monitor - size).max(Vec2::ZERO);
+    Vec2::new(origin.x.clamp(0.0, max.x), origin.y.clamp(0.0, max.y))
+}
+
+/// Local-space copy of a screen-space panel rect for hit tests: egui's
+/// pointer position is window-local while the anchor is a screen point, so
+/// the dismissal test must translate by the window origin first (the same
+/// conversion the painted surface uses).
+pub fn panel_rect_to_local(rect: Rect, outer_min: Option<Vec2>) -> Rect {
+    match outer_min {
+        Some(o) => rect.translate(-o),
+        None => rect,
+    }
+}
+
+/// The surfaces to paint and clip: the card unless it is hidden, plus the
+/// panel when it is open. Empty when the card is hidden and no panel is
+/// open — the window is hidden in that state, so no surface commands run.
+pub fn surface_parts(
+    hud_hidden: bool,
+    card_rect: Rect,
+    panel_rect: Option<Rect>,
+    r_card: f32,
+    r_panel: f32,
+) -> Vec<(Rect, f32)> {
+    let mut parts = Vec::new();
+    if !hud_hidden {
+        parts.push((card_rect, r_card));
+    }
+    if let Some(r) = panel_rect {
+        parts.push((r, r_panel));
+    }
+    parts
+}
+
+/// Panel surface rect with the rise animation offset — the single source
+/// for painting and for the dismissal hit test. Returns (rect, animation
+/// progress 0..1): at progress 0 the surface sits 12 pt above its final
+/// spot; the rise scales with k.
+pub fn panel_rect_at(anchor: Pos2, elapsed: Duration, k: f32) -> (Rect, f32) {
+    let prog = (elapsed.as_secs_f32() / 0.18).min(1.0);
+    let rise = (1.0 - prog) * 12.0 * k;
+    (
+        Rect::from_min_size(
+            Pos2::new(anchor.x, anchor.y + rise),
+            Vec2::new(panel_width(k), panel_height(k)),
+        ),
+        prog,
+    )
+}
+
+/// Numeric (port) field filter: ASCII digits only, at most five
+/// (u16 range). Pure so the field behaviour is testable.
+pub fn sanitize_numeric(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(5)
+        .collect()
+}
+
+/// Slider mapping: pointer fraction along the track (unclamped) to the
+/// snapped value — 0.1 granularity, clamped into the range.
+pub fn slider_value_at(t: f32, min: f32, max: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (((min + t * (max - min)) * 10.0).round() / 10.0).clamp(min, max)
+}
+
+/// Poll failure log throttle (spec F6): the first failure, then every
+/// 60th. Pure so the throttle is testable.
+pub fn should_log_failure(fails: u32) -> bool {
+    fails == 1 || fails % 60 == 0
+}
+
+/// Staleness watchdog gate (spec F6): warn once a summary is >= 8 s old,
+/// throttled to one line per 60 s. Pure so the gate is testable.
+pub fn stale_warn_due(age_secs: f64, last_warn_secs: f64) -> bool {
+    age_secs >= 8.0 && last_warn_secs >= 60.0
+}
+
+/// Skin resolution (spec F3/F12): explicit choice wins; System follows
+/// the cached Windows theme flag.
+pub fn effective_light_of(skin: SkinMode, theme_light: bool) -> bool {
+    match skin {
+        SkinMode::Dark => false,
+        SkinMode::Light => true,
+        SkinMode::System => theme_light,
+    }
 }
 
 /// Flat pill button painted from palette tokens. The explicit fill overrides
@@ -1074,10 +1312,7 @@ fn text_field(
             .hint_text(egui::RichText::new(hint).color(p.subtle)),
     );
     if numeric && response.changed() {
-        text.retain(|c| c.is_ascii_digit());
-        if text.len() > 5 {
-            text.truncate(5);
-        }
+        *text = sanitize_numeric(text);
     }
     let border = if danger {
         p.off
@@ -1123,10 +1358,10 @@ fn value_slider(
     let mut changed = false;
     if resp.clicked() || resp.dragged() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let t = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
-            let snapped = ((min + t * (max - min)) * 10.0).round() / 10.0;
+            let t = (pos.x - track.left()) / track.width();
+            let snapped = slider_value_at(t, min, max);
             if (snapped - *value).abs() > f32::EPSILON {
-                *value = snapped.clamp(min, max);
+                *value = snapped;
                 changed = true;
             }
         }
@@ -1408,12 +1643,15 @@ mod taskbar_strip {
     }
 
     /// Strip left edge: one capsule-gap after the other widget's visible
-    /// right edge, clamped into the taskbar row.
+    /// right edge, clamped into the taskbar row. The right-edge clamp runs
+    /// first, then the left edge: when the capsule cannot fit between the
+    /// obstacle and the row end it hugs the row's left edge instead of
+    /// escaping it (the old order could push x below r_left).
     fn strip_left(obs_right: i32, scale: f32, r_left: i32, r_right: i32, strip_w: i32) -> i32 {
         let vis = visible_right(obs_right, scale);
         (vis + px(scale, GAP_L) - px(scale, MARGIN_L))
-            .max(r_left)
             .min(r_right - strip_w - 8)
+            .max(r_left)
     }
 
     #[cfg(test)]
@@ -1448,6 +1686,86 @@ mod taskbar_strip {
             assert_eq!(strip_left(547, 1.5, 0, 900, 424), 468);
             // clamped by the row's left edge
             assert_eq!(strip_left(547, 1.5, 540, 2560, 424), 540);
+        }
+
+        #[test]
+        fn strip_left_cannot_escape_the_row() {
+            // Regression (v2.1.24): with the obstacle at 700 and only 60 px
+            // of row left, the old clamp order (max then min) pushed the
+            // strip to 228 — left of r_left. The fixed order (right-edge
+            // clamp first) hugs the row's left edge instead.
+            assert_eq!(strip_left(700, 1.5, 600, 660, 424), 600);
+        }
+
+        #[test]
+        fn px_rounds_logical_to_physical() {
+            assert_eq!(px(1.0, 8.0), 8);
+            assert_eq!(px(1.5, 8.0), 12);
+            assert_eq!(px(1.5, 5.0), 8); // 7.5 rounds away from zero
+            assert_eq!(px(2.0, 4.0), 8);
+        }
+
+        #[test]
+        fn capsule_fits_short_rows() {
+            // A 20 px row at 100%: tall = min(30, 20-4) = 16, centred y = 2.
+            assert_eq!(capsule_tall(20, 1.0), 16);
+            assert_eq!(capsule_y(20, 1.0), 2);
+            // A row exactly 30+4 tall: the cap height wins, no clamping.
+            assert_eq!(capsule_tall(34, 1.0), 30);
+        }
+
+        #[test]
+        fn segs_have_three_pills_with_the_right_layout() {
+            use std::sync::Mutex;
+            let summary = Mutex::new(crate::Summary {
+                state: crate::State::Generating,
+                pp: 1234.0,
+                pp_live: true,
+                tg: 56.0,
+                tg_live: true,
+                ..Default::default()
+            });
+            let mut stats = Stats::new();
+            unsafe { sample(&mut stats, &summary) };
+            let segs = unsafe { segs(&stats) };
+            assert_eq!(segs.len(), 3);
+            // Status pill: the state dot plus the status word.
+            assert_eq!(segs[0].dot, Some(GREEN));
+            assert_eq!(segs[0].pieces.len(), 1);
+            assert_eq!(segs[0].pieces[0].1, "generating");
+            // PP / TG pills: name, value, unit.
+            assert_eq!(segs[1].pieces.len(), 3);
+            assert_eq!(segs[1].pieces[0].1, "PP");
+            assert_eq!(segs[1].pieces[1].1, "1.2k");
+            assert_eq!(segs[1].pieces[2].1, "tok/s");
+            assert_eq!(segs[2].pieces[0].1, "TG");
+            assert_eq!(segs[2].pieces[1].1, "56");
+            assert_eq!(segs[2].pieces[2].1, "tok/s");
+        }
+
+        #[test]
+        fn sample_maps_summary_to_strip_tokens() {
+            use std::sync::Mutex;
+            let summary = Mutex::new(crate::Summary {
+                state: crate::State::Offline,
+                ..Default::default()
+            });
+            let mut stats = Stats::new();
+            unsafe { sample(&mut stats, &summary) };
+            assert_eq!(stats.status, "offline");
+            assert_eq!(stats.status_color, RED);
+            // No value and no live flag: the em-dash, not "0".
+            assert_eq!(stats.pp, "—");
+            assert_eq!(stats.tg, "—");
+            // Idle + zero rates also show em-dashes.
+            let summary2 = Mutex::new(crate::Summary {
+                state: crate::State::Idle,
+                ..Default::default()
+            });
+            let mut stats2 = Stats::new();
+            unsafe { sample(&mut stats2, &summary2) };
+            assert_eq!(stats2.status, "idle");
+            assert_eq!(stats2.status_color, GRAY);
         }
     }
 
@@ -1645,6 +1963,17 @@ mod taskbar_strip {
             }
             return;
         }
+        // A side-edge taskbar (ABE_LEFT / ABE_RIGHT) has no horizontal row
+        // to lay capsules along, and Win11 does not support side taskbars
+        // anyway; hide the strip instead of painting a misplaced
+        // full-height window over the desktop.
+        if abd.uEdge == 0 || abd.uEdge == 2 {
+            if SHOWN.load(Ordering::Relaxed) {
+                ShowWindow(hwnd, SW_HIDE);
+                SHOWN.store(false, Ordering::Relaxed);
+            }
+            return;
+        }
         let strip_h = th;
         let hdc = GetDC(hwnd);
         let scale = scale();
@@ -1811,8 +2140,14 @@ mod taskbar_strip {
 /// Actions relayed from the Windows tray icon to the egui update loop.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrayAction {
+    /// Open the settings panel (implies "show the window").
     OpenPanel,
+    /// Menu 显示/隐藏悬浮窗 before resolution: send() decides the target
+    /// from the window's real visibility and flips Win32 immediately.
     ToggleVisible,
+    /// A visibility flip already decided at the WndProc; the UI side only
+    /// mirrors it (no re-derivation from a mirror).
+    SetVis { hidden: bool },
     ThemeChanged,
     Exit,
 }
@@ -1823,6 +2158,7 @@ pub enum TrayAction {
 #[cfg(windows)]
 mod win_tray {
     use std::sync::mpsc::Sender;
+    use std::sync::OnceLock;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1830,10 +2166,15 @@ mod win_tray {
         NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CallWindowProcW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetCursorPos,
+        AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyMenu, GetCursorPos, RegisterClassExW, ShowWindow, SW_SHOWNORMAL, WNDCLASSEXW,
+        WS_POPUP, CS_OWNDC,
         GetWindowLongPtrW, GWL_EXSTYLE, GWLP_WNDPROC, HMENU, LoadIconW,
-        MF_STRING, SetWindowLongPtrW, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        IsWindowVisible, MF_STRING, PostMessageW, SetForegroundWindow, SetWindowLongPtrW,
+        SetWindowPos, SW_HIDE, SW_SHOW,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_NOZORDER, TrackPopupMenu, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
+        WM_NULL,
         WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
@@ -1846,15 +2187,108 @@ mod win_tray {
 
     type FnPtr = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
-    static mut ORIG_PROC: Option<FnPtr> = None;
-    static mut TX: Option<Sender<TrayAction>> = None;
-    static mut NID: Option<NOTIFYICONDATAW> = None;
+    // All win_tray state is confined to the UI thread: the helper window,
+    // its subclassed proc and every tray message live there. The OnceLock
+    // slots below replace the old `static mut` + raw-reference pattern (the
+    // four compiler warnings); HWND and NOTIFYICONDATAW are plain handles /
+    // POD data, so the Sync wrappers only document that confinement.
+
+    /// Plain-handle / POD wrappers: UI-thread confinement makes Send+Sync
+    /// sound here — no cross-thread access ever happens.
+    struct HwndSlot(HWND);
+    unsafe impl Send for HwndSlot {}
+    unsafe impl Sync for HwndSlot {}
+    struct NidSlot(NOTIFYICONDATAW);
+    unsafe impl Send for NidSlot {}
+    unsafe impl Sync for NidSlot {}
+
+    static ORIG_PROC: OnceLock<FnPtr> = OnceLock::new();
+    /// egui context so tray actions can wake the render loop while the HUD
+    /// window is hidden (a hidden window produces no frames on its own).
+    static CTX: OnceLock<egui::Context> = OnceLock::new();
+    static TX: OnceLock<Sender<TrayAction>> = OnceLock::new();
+    static NID: OnceLock<NidSlot> = OnceLock::new();
+    /// HUD window handle, so tray actions can flip visibility at the Win32
+    /// level immediately (spec F4): a hidden egui window may not produce
+    /// frames, and queued actions would never be polled. Visibility is
+    /// always queried from the window itself — the App-side mirror is only
+    /// a cache and must never drive a decision.
+    static HUD: OnceLock<HwndSlot> = OnceLock::new();
+
+    pub fn set_ctx(ctx: egui::Context) {
+        let _ = CTX.set(ctx);
+    }
+
+    pub fn set_hud(hwnd: HWND) {
+        let _ = HUD.set(HwndSlot(hwnd));
+    }
+
+    /// The stored HUD handle, if the tray is installed.
+    pub fn hud_hwnd() -> Option<HWND> {
+        HUD.get().map(|s| s.0)
+    }
+
+    /// The window's real visibility, per Win32. None when no HUD is stored.
+    pub unsafe fn hud_visible() -> Option<bool> {
+        hud_hwnd().map(|h| IsWindowVisible(h) != 0)
+    }
+
+    /// Show/Hide the real window. Idempotent: ShowWindow with the state the
+    /// window already is in is a no-op.
+    pub unsafe fn apply_vis(hidden: bool) {
+        if let Some(h) = hud_hwnd() {
+            ShowWindow(h, if hidden { SW_HIDE } else { SW_SHOW });
+        }
+    }
+
+    /// Give the HUD window keyboard focus. A panel opened from the tray
+    /// relies on focus-loss dismissal, which needs the window to actually
+    /// be foreground; without this the panel could never be dismissed by
+    /// clicking the desktop.
+    pub unsafe fn focus_hud() {
+        if let Some(h) = hud_hwnd() {
+            if SetForegroundWindow(h) == 0 {
+                crate::log::warn("tray: SetForegroundWindow on HUD failed");
+            }
+        }
+    }
+
+    fn channel_send(action: TrayAction) {
+        if let Some(tx) = TX.get() {
+            let _ = tx.send(action);
+        }
+    }
 
     fn send(action: TrayAction) {
-        unsafe {
-            if let Some(tx) = TX.as_ref() {
-                let _ = tx.send(action);
+        match action {
+            TrayAction::OpenPanel => {
+                // Win32 first (spec F4): show the window before the queued
+                // action needs polling.
+                unsafe {
+                    if let Some(h) = hud_hwnd() {
+                        if IsWindowVisible(h) == 0 {
+                            ShowWindow(h, SW_SHOW);
+                        }
+                    }
+                }
+                channel_send(TrayAction::OpenPanel);
             }
+            TrayAction::ToggleVisible => {
+                // Decide from the window's real visibility — never from the
+                // App-side mirror, which desyncs when the panel hides the
+                // window egui-side. The resolved target rides in the channel
+                // message so the UI side only mirrors it.
+                let actual = unsafe { hud_visible() }.unwrap_or(true);
+                let (new_hidden, _) = crate::decide_vis(actual, crate::VisIntent::Toggle);
+                unsafe { apply_vis(new_hidden) };
+                channel_send(TrayAction::SetVis {
+                    hidden: new_hidden,
+                });
+            }
+            other => channel_send(other),
+        }
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
         }
     }
 
@@ -1871,8 +2305,21 @@ mod win_tray {
         AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
+        // TrackPopupMenu needs the owning window in the foreground, and a
+        // WM_NULL afterwards, or the menu's mouse capture stays dirty and
+        // every later right-click on the icon is dead.
+        if SetForegroundWindow(hwnd) == 0 {
+            crate::log::warn("tray menu: SetForegroundWindow failed");
+        }
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
+    }
+
+    /// Class proc for the helper window: plain default handling. The tray
+    /// subclass chains to this, so it must never loop back into tray_proc.
+    unsafe extern "system" fn tray_cls_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wp, lp)
     }
 
     unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1905,18 +2352,50 @@ mod win_tray {
             WM_CLOSE => remove(),
             _ => {}
         }
-        match ORIG_PROC {
-            Some(orig) => CallWindowProcW(Some(orig), hwnd, msg, wp, lp),
+        match ORIG_PROC.get() {
+            Some(&orig) => CallWindowProcW(Some(orig), hwnd, msg, wp, lp),
             None => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 
-    /// Add the tray icon and subclass the window proc so tray messages land.
-    pub unsafe fn install(hwnd: HWND, tx: Sender<TrayAction>) {
-        TX = Some(tx);
+    /// Add the tray icon and subclass a dedicated 0x0 tool window so tray
+    /// messages and the popup menu keep working even while the main window is
+    /// hidden (the hud window must never own the menu).
+    pub unsafe fn install(tx: Sender<TrayAction>) {
+        let _ = TX.set(tx);
         // Icon id 1 is the group icon winres embeds from icon.ico.
         let icon = LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as *const u16);
         let tip: Vec<u16> = "Basalt Monitor\0".encode_utf16().collect();
+        let cls: Vec<u16> = "BasaltTrayMsg\0".encode_utf16().collect();
+        let mut wc: WNDCLASSEXW = std::mem::zeroed();
+        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        wc.style = CS_OWNDC;
+        wc.lpfnWndProc = Some(tray_cls_proc);
+        wc.hInstance = GetModuleHandleW(std::ptr::null());
+        wc.lpszClassName = cls.as_ptr();
+        if RegisterClassExW(&wc) == 0 {
+            crate::log::warn("tray helper class register failed");
+            return;
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            cls.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            wc.hInstance,
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            crate::log::warn("tray helper window create failed");
+            return;
+        }
+        ShowWindow(hwnd, SW_SHOWNORMAL as i32);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -1929,16 +2408,16 @@ mod win_tray {
         }
         let added = Shell_NotifyIconW(NIM_ADD, &nid);
         crate::log::info(&format!("tray NIM_ADD ok={} icon={:p}", added, nid.hIcon));
-        NID = Some(nid);
+        let _ = NID.set(NidSlot(nid));
         let orig: isize = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        ORIG_PROC = Some(std::mem::transmute::<isize, FnPtr>(orig));
+        let _ = ORIG_PROC.set(std::mem::transmute::<isize, FnPtr>(orig));
         let proc: isize = std::mem::transmute::<FnPtr, isize>(tray_proc);
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc);
     }
 
     pub unsafe fn remove() {
-        if let Some(nid) = NID.as_ref() {
-            Shell_NotifyIconW(NIM_DELETE, nid);
+        if let Some(slot) = NID.get() {
+            Shell_NotifyIconW(NIM_DELETE, &slot.0);
         }
     }
 
@@ -1984,9 +2463,6 @@ struct App {
     /// When the panel opened; guards the focus-loss dismiss and drives the
     /// slide-in rise animation.
     panel_opened_at: std::time::Instant,
-    /// True once the panel has held keyboard focus; guards outside-click
-    /// dismissal so an unactivated right-click cannot close it at once.
-    panel_had_focus: bool,
     /// --settings at startup: open the panel on the first frame.
     open_settings_at_start: bool,
     /// True right after the panel opened: the click that opened it (right
@@ -2021,6 +2497,9 @@ struct App {
     last_save: std::time::Instant,
     /// Throttle for the font-slider log line.
     font_log_at: std::time::Instant,
+    /// Last egui pixels-per-point seen; a change means the window moved to
+    /// a monitor with a different scale (or the system DPI changed).
+    last_ppp: f32,
 }
 
 impl App {
@@ -2032,6 +2511,8 @@ impl App {
         open_settings: bool,
     ) -> Self {
         setup_fonts(&cc.egui_ctx, cfg.weight);
+        #[cfg(windows)]
+        win_tray::set_ctx(cc.egui_ctx.clone());
         let base_style = (*cc.egui_ctx.style()).clone();
         let port_text = cfg.port.to_string();
         let k_apply = cfg.font_size / BASE_FONT;
@@ -2039,7 +2520,10 @@ impl App {
             tray_rx: None,
             hud_hidden: cfg.hud_hidden,
             hidden_applied: false,
-            theme_light: false,
+            // Read the theme once at construction so the first frame is
+            // already correct (the 2 s periodic re-read must not delay the
+            // startup value, or System+light shows dark for ~2 s).
+            theme_light: theme_light_registry().unwrap_or(false),
             last_theme_poll: std::time::Instant::now(),
             summary,
             server,
@@ -2047,7 +2531,6 @@ impl App {
             panel_open: false,
             panel_anchor: None,
             panel_opened_at: std::time::Instant::now(),
-            panel_had_focus: false,
             open_settings_at_start: open_settings,
             panel_open_click: false,
             last_stale_warn: std::time::Instant::now(),
@@ -2062,12 +2545,15 @@ impl App {
             last_region: Vec::new(),
             last_save: std::time::Instant::now(),
             font_log_at: std::time::Instant::now(),
+            last_ppp: cc.egui_ctx.pixels_per_point(),
         }
     }
 
     /// Push host/port to the poller thread.
     fn sync_server(&self) {
-        let mut g = self.server.lock().unwrap();
+        // Poison-tolerant: a panicking poller iteration must not wedge the
+        // UI thread on a poisoned lock.
+        let mut g = self.server.lock().unwrap_or_else(|e| e.into_inner());
         g.host = self.cfg.host.clone();
         g.port = self.cfg.port;
     }
@@ -2081,9 +2567,9 @@ impl App {
         let ms = ctx
             .input(|i| i.viewport().monitor_size)
             .unwrap_or(Vec2::new(1920.0, 1080.0));
-        let cw = CARD_W * self.scale();
-        self.cfg.x = (ms.x - cw - 40.0).max(0.0);
-        self.cfg.y = 60.0;
+        let (x, y) = top_right_pos(ms, CARD_W * self.scale());
+        self.cfg.x = x;
+        self.cfg.y = y;
     }
 
     /// Open the unified panel anchored at `anchor_screen` (screen space).
@@ -2093,7 +2579,6 @@ impl App {
         self.refresh_theme(true);
         self.panel_open = true;
         self.panel_opened_at = std::time::Instant::now();
-        self.panel_had_focus = false;
         self.port_text = self.cfg.port.to_string();
         self.last_save = std::time::Instant::now();
         self.k_apply = self.scale();
@@ -2102,8 +2587,7 @@ impl App {
         let h = panel_height(k);
         let mut pos = anchor_screen + Vec2::new(SPACE_XS * k, SPACE_XS * k);
         if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
-            pos.x = pos.x.clamp(0.0, (ms.x - w).max(0.0));
-            pos.y = pos.y.clamp(0.0, (ms.y - h).max(0.0));
+            pos = clamp_anchor(pos, Vec2::new(w, h), ms);
         }
         self.panel_anchor = Some(Pos2::new(pos.x, pos.y));
         self.panel_open_click = true;
@@ -2281,6 +2765,7 @@ impl App {
             let pos = top_resp.interact_pointer_pos().unwrap_or_default();
             if pin_zone.contains(pos) {
                 self.cfg.pinned = !self.cfg.pinned;
+                log::info(&format!("pin toggled ={}", self.cfg.pinned));
                 save_config(&self.cfg);
             } else if gear_zone.contains(pos) {
                 let outer_min = ctx
@@ -2443,6 +2928,11 @@ impl App {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let origin = ui.max_rect().min;
         let mut dirty = false;
+        // Set by the address row: a text field holds keyboard focus, so the
+        // global arrow-key font control must stand down (the arrows belong
+        // to the caret then). Assigned unconditionally in row 1, read in
+        // row 2.
+        let text_focused;
 
         // Backdrop: the panel surface first so the rows sit on it.
         ui.painter().rect(
@@ -2461,7 +2951,6 @@ impl App {
         // --- Quick action rows ---
         let mut y = origin.y + pad;
         let mut clicks = [false; 2];
-        let mut row_rects: Vec<Rect> = Vec::new();
         for (i, label) in [
             if self.cfg.pinned { "取消置顶" } else { "置顶" },
             "重置位置",
@@ -2475,7 +2964,6 @@ impl App {
             if resp.clicked() {
                 clicks[i] = true;
             }
-            row_rects.push(rect);
             y += item_h;
         }
         sep(ui, origin.x + pad, origin.x + w - pad, y + SPACE_XS * k + 0.5);
@@ -2484,7 +2972,7 @@ impl App {
         // --- Grouped settings rows: address / font / skin ---
         let group_rect = Rect::from_min_max(
             Pos2::new(origin.x + pad + SPACE_S * k, y),
-            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 6.0 * row_h),
+            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 7.0 * row_h),
         );
         ui.painter().rect(
             group_rect,
@@ -2526,7 +3014,7 @@ impl App {
                 p.muted,
             );
             let host_w = (control_w - port_w - SPACE_S * k).max(60.0 * k);
-            if text_field(
+            let host_resp = text_field(
                 &mut row_ui,
                 &mut self.cfg.host,
                 host_w,
@@ -2537,13 +3025,12 @@ impl App {
                 false,
                 "主机",
                 false,
-            )
-            .changed()
-            {
+            );
+            if host_resp.changed() {
                 dirty = true;
             }
             let danger = parse_port_text(&self.port_text).is_none();
-            if text_field(
+            let port_resp = text_field(
                 &mut row_ui,
                 &mut self.port_text,
                 port_w,
@@ -2554,9 +3041,9 @@ impl App {
                 danger,
                 "端口",
                 true,
-            )
-            .changed()
-            {
+            );
+            text_focused = host_resp.has_focus() || port_resp.has_focus();
+            if port_resp.changed() {
                 if let Some(port) = parse_port_text(&self.port_text) {
                     self.cfg.port = port;
                     dirty = true;
@@ -2597,9 +3084,13 @@ impl App {
             );
             // Keyboard font control: with the panel open, Left/Right arrows
             // step the font by half a point. Pointer hit-testing stays the
-            // primary path; this is the keyboard-accessible one.
+            // primary path; this is the keyboard-accessible one. It stands
+            // down while a text field holds focus — there the arrows move
+            // the caret, not the font size.
             let d = ui.ctx().input(|i| {
-                if i.key_pressed(egui::Key::ArrowRight) {
+                if text_focused {
+                    0.0
+                } else if i.key_pressed(egui::Key::ArrowRight) {
                     0.5
                 } else if i.key_pressed(egui::Key::ArrowLeft) {
                     -0.5
@@ -2610,8 +3101,12 @@ impl App {
             if d != 0.0 {
                 self.cfg.font_size = (self.cfg.font_size + d).clamp(10.0, 28.0);
                 dirty = true;
-                self.font_log_at = std::time::Instant::now();
-                log::info(&format!("font keys -> {:.1} pt", self.cfg.font_size));
+                // Same one-line-per-second throttle as the slider: holding
+                // an arrow key must not flood the log.
+                if self.font_log_at.elapsed().as_secs() >= 1 {
+                    self.font_log_at = std::time::Instant::now();
+                    log::info(&format!("font keys -> {:.1} pt", self.cfg.font_size));
+                }
             }
             if font_changed {
                 dirty = true;
@@ -2787,6 +3282,7 @@ impl App {
             );
             if zone_resp.clicked() {
                 self.cfg.autostart = !self.cfg.autostart;
+                log::info(&format!("autostart switched ={}", self.cfg.autostart));
                 apply_autostart(self.cfg.autostart);
                 dirty = true;
             }
@@ -2845,6 +3341,7 @@ impl App {
             );
             if zone_resp.clicked() {
                 self.cfg.taskbar_stats = !self.cfg.taskbar_stats;
+                log::info(&format!("taskbar switched ={}", self.cfg.taskbar_stats));
                 #[cfg(windows)]
                 taskbar_strip::ENABLED.store(
                     self.cfg.taskbar_stats,
@@ -2879,7 +3376,70 @@ impl App {
             };
             row_ui.painter().circle_filled(Pos2::new(knob_x, cy), knob_r, knob_c);
         }
-        y += 6.0 * row_h;
+        // Row 7: main window visibility; off keeps tray + taskbar strip only.
+        {
+            let row = settings_row_rect(group_rect, 6, row_h);
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("panel_mainwin_row")
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing = Vec2::new(SPACE_S * k, 0.0);
+            row_ui.add_space(SPACE_M * k);
+            let (label_rect, _) =
+                row_ui.allocate_exact_size(Vec2::new(label_w, control_h), egui::Sense::hover());
+            row_ui.painter().text(
+                label_rect.left_center(),
+                Align2::LEFT_CENTER,
+                "主窗口",
+                TextStyle::Body.resolve(row_ui.style()),
+                p.muted,
+            );
+            let sw_w = 40.0 * k;
+            let sw_h = 20.0 * k;
+            let (zone_rect, zone_resp) = row_ui.allocate_exact_size(
+                Vec2::new(sw_w, control_h),
+                egui::Sense::click(),
+            );
+            if zone_resp.clicked() {
+                // Route through the one visibility setter (mirror + config +
+                // Win32 + egui + log stay consistent). The setter saves, so
+                // no dirty-flag write is needed here. The panel stays open
+                // when the card hides: settings must survive the main
+                // window's disappearance.
+                let target = !self.cfg.hud_hidden;
+                log::info(&format!("main-window switched hidden={}", target));
+                self.set_vis_hidden(ctx, target, "panel main-window switch");
+            }
+            let cy = zone_rect.center().y;
+            let track = Rect::from_min_max(
+                Pos2::new(zone_rect.left(), cy - sw_h / 2.0),
+                Pos2::new(zone_rect.left() + sw_w, cy + sw_h / 2.0),
+            );
+            let hovered = zone_resp.hovered();
+            let (mut track_c, knob_c) = if !self.cfg.hud_hidden {
+                (p.accent, p.on_accent)
+            } else {
+                (p.track, p.muted)
+            };
+            if hovered {
+                track_c = if !self.cfg.hud_hidden {
+                    p.accent_hover
+                } else {
+                    p.surface_hi
+                };
+            }
+            row_ui.painter().rect_filled(track, egui::Rounding::same(sw_h / 2.0), track_c);
+            let knob_r = sw_h / 2.0 - 2.0 * k;
+            let knob_x = if !self.cfg.hud_hidden {
+                track.right() - sw_h / 2.0
+            } else {
+                track.left() + sw_h / 2.0
+            };
+            row_ui.painter().circle_filled(Pos2::new(knob_x, cy), knob_r, knob_c);
+        }
+        y += 7.0 * row_h;
         sep(ui, origin.x + pad, origin.x + w - pad, y + SPACE_XS * k + 0.5);
         y += sep_h;
 
@@ -2923,9 +3483,9 @@ impl App {
             let ms = ctx
                 .input(|i| i.viewport().monitor_size)
                 .unwrap_or(Vec2::new(1920.0, 1080.0));
-            let cw = CARD_W * self.scale();
-            self.cfg.x = (ms.x - cw - 40.0).max(0.0);
-            self.cfg.y = 60.0;
+            let (x, y) = top_right_pos(ms, CARD_W * self.scale());
+            self.cfg.x = x;
+            self.cfg.y = y;
             save_config(&self.cfg);
             self.close_panel(ctx);
         }
@@ -2962,19 +3522,27 @@ impl App {
         // Like a native context menu: a primary click outside the panel, or
         // another right click, dismisses it. The opening click itself is
         // swallowed first (panel_open_click), otherwise the panel would
-        // close in the same frame it opened.
+        // close in the same frame it opened. The hit area is the whole
+        // painted panel surface — clicks on its own padding, separators or
+        // row gaps keep it open (v2.1.24 checked only the inner rects and
+        // closed on those).
         if self.panel_open_click {
             self.panel_open_click = false;
         } else if self.panel_open
             && (ctx.input(|i| i.pointer.primary_clicked())
                 || ctx.input(|i| i.pointer.secondary_clicked()))
         {
-            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                let inside = row_rects.iter().any(|r| r.contains(pos))
-                    || group_rect.contains(pos)
-                    || reset_rect.contains(pos)
-                    || exit_rect.contains(pos);
-                if !inside {
+            if let (Some(pos), Some(anchor)) = (
+                ctx.input(|i| i.pointer.interact_pos()),
+                self.panel_anchor,
+            ) {
+                let (panel_rect, _) =
+                    panel_rect_at(anchor, self.panel_opened_at.elapsed(), self.k_apply);
+                let panel_rect = panel_rect_to_local(
+                    panel_rect,
+                    ctx.input(|i| i.viewport().outer_rect.map(|r| r.min.to_vec2())),
+                );
+                if !panel_rect.contains(pos) {
                     self.close_panel(ctx);
                 }
             }
@@ -2984,13 +3552,22 @@ impl App {
     /// Close the unified panel: persist settings, sync the poller target and
     /// hide. State only — update()'s next geometry pass shrinks the window
     /// back to the card.
-    fn close_panel(&mut self, _ctx: &egui::Context) {
+    fn close_panel(&mut self, ctx: &egui::Context) {
         self.panel_open = false;
         self.panel_anchor = None;
-        self.panel_had_focus = false;
         self.sync_server();
         self.last_save = std::time::Instant::now();
         save_config(&self.cfg);
+        if self.hud_hidden {
+            // The card is hidden and the last settings surface is gone: the
+            // window itself goes down with them.
+            #[cfg(windows)]
+            unsafe {
+                win_tray::apply_vis(true);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            log::info("hud visibility hidden=true (panel closed, main window hidden)");
+        }
     }
 }
 
@@ -3008,7 +3585,8 @@ impl App {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         unsafe {
-            win_tray::install(handle, tx);
+            win_tray::set_hud(handle);
+            win_tray::install(tx);
             win_tray::hide_from_taskbar(handle);
         }
         self.tray_rx = Some(rx);
@@ -3023,35 +3601,41 @@ impl App {
         while let Ok(action) = rx.try_recv() {
             match action {
                 TrayAction::OpenPanel => {
+                    // The WndProc already showed the window at the Win32
+                    // level (spec F4); give it keyboard focus so the
+                    // focus-loss dismissal works for the opened panel, and
+                    // mirror the persisted flag through the one setter —
+                    // a stale hud_hidden must not survive a tray open.
+                    #[cfg(windows)]
+                    unsafe {
+                        win_tray::focus_hud();
+                    }
+                    self.set_vis_hidden(ctx, false, "tray open");
                     let outer_min = ctx
                         .input(|i| i.viewport().outer_rect.map(|r| r.min))
                         .unwrap_or(Pos2::new(self.cfg.x, self.cfg.y));
                     let anchor = outer_min.to_vec2()
                         + Vec2::new(16.0 * self.scale(), 40.0 * self.scale());
-                    if self.hud_hidden {
-                        self.hud_hidden = false;
-                        self.cfg.hud_hidden = false;
-                        save_config(&self.cfg);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    }
                     log::info("panel opened (tray)");
                     self.open_panel(ctx, anchor);
+                }
+                TrayAction::SetVis { hidden } => {
+                    // The flip was decided at the WndProc from the window's
+                    // real visibility and Win32 already applied it; mirror
+                    // it (idempotent ShowWindow + egui + config + log).
+                    // A hide drops the settings panel first: the tray toggle
+                    // means hide everything, while the panel switch only
+                    // hides the card.
+                    if hidden && self.panel_open {
+            self.close_panel(ctx);
+                    }
+                    self.set_vis_hidden(ctx, hidden, "tray menu");
+                    ctx.request_repaint();
                 }
                 TrayAction::ThemeChanged => {
                     self.refresh_theme(true);
                     log::info("system theme changed (tray)");
                     ctx.request_repaint();
-                }
-                TrayAction::ToggleVisible => {
-                    self.hud_hidden = !self.hud_hidden;
-                    self.cfg.hud_hidden = self.hud_hidden;
-                    save_config(&self.cfg);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hud_hidden));
-                    ctx.request_repaint();
-                    log::info(&format!(
-                        "hud visibility toggled (tray): hidden={}",
-                        self.hud_hidden
-                    ));
                 }
                 TrayAction::Exit => {
                     #[cfg(windows)]
@@ -3062,9 +3646,41 @@ impl App {
                     save_config(&self.cfg);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                TrayAction::ToggleVisible => {
+                    // send() resolves this into SetVis before the channel;
+                    // it must never arrive here.
+                    log::warn("unexpected tray action on channel: ToggleVisible");
+                }
             }
         }
         self.tray_rx = Some(rx);
+    }
+
+    /// The one and only setter for HUD visibility (spec §5.2). Applies the
+    /// Win32 Show/Hide (immediate, idempotent), the egui visibility
+    /// command, the mirrored flag, the persisted config and the log line in
+    /// one place, so mirror / config / window can never disagree again.
+    /// Every entry point (startup, tray, panel switch, --settings) goes
+    /// through here.
+    fn set_vis_hidden(&mut self, ctx: &egui::Context, hidden: bool, reason: &str) {
+        let changed = self.hud_hidden != hidden || self.cfg.hud_hidden != hidden;
+        self.hud_hidden = hidden;
+        self.cfg.hud_hidden = hidden;
+        // Hiding the main window keeps the window up while the settings
+        // panel is open: the window lives on as long as any surface paints.
+        let visible = !hidden || self.panel_open;
+        #[cfg(windows)]
+        unsafe {
+            win_tray::apply_vis(!visible);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        log::info(&format!(
+            "hud visibility hidden={} visible={} ({})",
+            hidden, visible, reason
+        ));
+        if changed {
+            save_config(&self.cfg);
+        }
     }
 
     /// Re-read the Windows theme flag at most every 2 s (or on demand).
@@ -3106,11 +3722,18 @@ impl App {
 
     /// Palette mode actually in effect: explicit choice or cached theme.
     fn effective_light(&self) -> bool {
-        match self.cfg.skin {
-            SkinMode::Dark => false,
-            SkinMode::Light => true,
-            SkinMode::System => self.theme_light,
-        }
+        effective_light_of(self.cfg.skin, self.theme_light)
+    }
+}
+
+impl Drop for App {
+    /// Safety net for the exit-path final save (spec F7): covers Alt+F4 /
+    /// WM_CLOSE and any close path that skips the UI exit buttons. eframe
+    /// drops the App when its event loop ends, so this runs exactly once
+    /// per process; the UI exits already saved, and rewriting the same
+    /// config is idempotent.
+    fn drop(&mut self) {
+        save_config(&self.cfg);
     }
 }
 
@@ -3129,15 +3752,20 @@ impl eframe::App for App {
         self.keep_taskbar_hidden(_frame);
         if self.hud_hidden && !self.hidden_applied {
             self.hidden_applied = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            log::info("hud hidden at start (config hud_hidden)");
+            self.set_vis_hidden(ctx, true, "config hidden");
         }
-        let s = self.summary.lock().unwrap().clone();
+        // Poison-tolerant: the poller's panic isolation must not be able to
+        // wedge the UI thread on a poisoned lock.
+        let s = self
+            .summary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         // Watchdog: if the poller thread stops storing values the card would
         // silently freeze on stale metrics; warn (throttled) and keep the UI
         // repainting at 1 Hz so it stays interactive either way.
         let age = s.updated_at.elapsed().as_secs_f64();
-        if age >= 8.0 && self.last_stale_warn.elapsed().as_secs_f64() >= 60.0 {
+        if stale_warn_due(age, self.last_stale_warn.elapsed().as_secs_f64()) {
             self.last_stale_warn = std::time::Instant::now();
             log::warn(&format!("poller stale: no metrics update for {:.0}s", age));
         }
@@ -3153,16 +3781,6 @@ impl eframe::App for App {
             self.k_apply = self.scale();
         }
         let k = self.k_apply;
-
-        // --settings at startup: open the panel once, under the card.
-        if self.open_settings_at_start && !self.panel_open {
-            self.open_settings_at_start = false;
-            let anchor = Vec2::new(
-                self.cfg.x,
-                self.cfg.y + card_height(off, &s, k) + SPACE_M * k,
-            );
-            self.open_panel(ctx, anchor);
-        }
 
         // --- Skin and font size style cache: rebuilding an identical style
         // every idle frame made egui re-prepare its texture atlas for
@@ -3198,6 +3816,24 @@ impl eframe::App for App {
             }
         }
 
+        // --settings at startup: open the panel once, under the card. Runs
+        // after position initialization so the anchor uses the real card
+        // position (first run: top-right, not the pre-init default), and
+        // unhides first when the config asked to start hidden — opening
+        // the settings implies a visible window (F5).
+        if self.open_settings_at_start && !self.panel_open {
+            self.open_settings_at_start = false;
+            if self.hud_hidden {
+                self.set_vis_hidden(ctx, false, "--settings implies visible");
+            }
+            let anchor = Vec2::new(
+                self.cfg.x,
+                self.cfg.y + card_height(off, &s, k) + SPACE_M * k,
+            );
+            log::info("panel opened (--settings)");
+            self.open_panel(ctx, anchor);
+        }
+
         // --- Geometry: the card stays anchored at its configured position
         // no matter what is open. The window only grows to the union of the
         // card and any open popup, so a popup never replaces or moves the
@@ -3218,67 +3854,113 @@ impl eframe::App for App {
         let rise = (1.0 - panel_progress) * 12.0 * k;
 
         // Surfaces and their corner radii, screen space.
-        let mut parts: Vec<(Rect, f32)> = vec![(card_rect, CORNER_R * k)];
-        if self.panel_open {
-            if let Some(anchor) = self.panel_anchor {
-                parts.push((
-                    Rect::from_min_size(
-                        Pos2::new(anchor.x, anchor.y + rise),
-                        Vec2::new(panel_width(k), panel_height(k)),
-                    ),
-                    MENU_R * k,
-                ));
-            }
-        }
-        let mut union = parts[0].0;
-        for (r, _) in parts.iter().skip(1) {
-            union = union.union(*r);
-        }
-        let window_origin = union.min;
-        let window_size = union.size();
-
-        if (window_size - self.last_size).length() > 0.5 {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size));
-            self.last_size = window_size;
-        }
-        // The clip region follows every surface position change, not only
-        // size changes: during the settings rise the beside-placement keeps
-        // a constant window size while the panel slides.
+        let panel_rect = if self.panel_open {
+            self.panel_anchor.map(|anchor| {
+                Rect::from_min_size(
+                    Pos2::new(anchor.x, anchor.y + rise),
+                    Vec2::new(panel_width(k), panel_height(k)),
+                )
+            })
+        } else {
+            None
+        };
+        let parts = surface_parts(
+            self.hud_hidden,
+            card_rect,
+            panel_rect,
+            CORNER_R * k,
+            MENU_R * k,
+        );
+        // Monitor / DPI change: egui's pixels-per-point follows the window's
+        // current monitor. cfg.x/y are point coordinates written at the
+        // scale they were dragged with; after a scale change, re-anchor them
+        // at the window's real physical position so the correction below
+        // does not drag the window back to a stale scale. Mixed-DPI
+        // multi-monitor stays an approximation (spec baseline: single
+        // monitor); same-DPI multi-monitor is exact. Runs even with no
+        // surface so a DPI change while hidden does not desync the mirror.
         #[cfg(windows)]
         {
             let ppp = ctx.pixels_per_point();
-            let region: Vec<(i32, i32, i32, i32, i32)> = parts
-                .iter()
-                .map(|(r, rad)| {
-                    (
-                        ((r.min.x - window_origin.x) * ppp).round() as i32,
-                        ((r.min.y - window_origin.y) * ppp).round() as i32,
-                        (r.width() * ppp).round() as i32,
-                        (r.height() * ppp).round() as i32,
-                        (rad * ppp).round() as i32,
-                    )
-                })
-                .collect();
-            if self.last_region != region {
-                if let Some(hwnd) = native::find_hud() {
-                    native::round_window_multi(hwnd, &region);
+            if (ppp - self.last_ppp).abs() > f32::EPSILON {
+                let reanchor = self.initialized;
+                self.last_ppp = ppp;
+                if reanchor {
+                    if let Some(hwnd) = native::find_hud() {
+                        if let Some((px, py)) = native::window_pos_px(hwnd) {
+                            self.cfg.x = px as f32 / ppp;
+                            self.cfg.y = py as f32 / ppp;
+                        }
+                    }
                 }
-                self.last_region = region;
             }
         }
-        // Move only when the target differs. During a card drag the drag
-        // handler owns the position (cfg is updated to match first); popups
-        // are open only while the card is not interactive.
-        #[cfg(windows)]
-        {
-            if let Some(hwnd) = native::find_hud() {
+        // A hidden card with the settings panel still open keeps the window
+        // up showing only the panel: hiding the main window from its switch
+        // must not take the settings surface down with it. With neither
+        // surface there is nothing to paint and the visibility rule hides
+        // the window instead.
+        // Fallback origin for the (hidden, no-panel) state where no surface
+        // commands run; the local-space helper below only reads it then.
+        let mut window_origin = Pos2::new(card_rect.min.x, card_rect.min.y);
+        if !parts.is_empty() {
+            let mut union = parts[0].0;
+            for (r, _) in parts.iter().skip(1) {
+                union = union.union(*r);
+            }
+            let window_size = union.size();
+            window_origin = union.min;
+            // Keep the whole union (card + panel) on-screen: clamping only
+            // the panel anchor let the card hang off a monitor edge when
+            // the panel opened near the right border (the union min is not
+            // the anchor).
+            if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
+                let clamped = clamp_union_origin(window_origin.to_vec2(), window_size, ms);
+                window_origin = Pos2::new(clamped.x, clamped.y);
+            }
+
+            if (window_size - self.last_size).length() > 0.5 {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size));
+                self.last_size = window_size;
+            }
+            // The clip region follows every surface position change, not
+            // only size changes: during the settings rise the
+            // beside-placement keeps a constant window size while the panel
+            // slides.
+            #[cfg(windows)]
+            {
                 let ppp = ctx.pixels_per_point();
-                let target = (
-                    (window_origin.x * ppp).round() as i32,
-                    (window_origin.y * ppp).round() as i32,
-                );
-                if native::window_pos_px(hwnd) != Some(target) {
-                    native::set_window_pos(hwnd, target.0, target.1);
+                let region: Vec<(i32, i32, i32, i32, i32)> = parts
+                    .iter()
+                    .map(|(r, rad)| {
+                        (
+                            ((r.min.x - window_origin.x) * ppp).round() as i32,
+                            ((r.min.y - window_origin.y) * ppp).round() as i32,
+                            (r.width() * ppp).round() as i32,
+                            (r.height() * ppp).round() as i32,
+                            (rad * ppp).round() as i32,
+                        )
+                    })
+                    .collect();
+                if self.last_region != region {
+                    if let Some(hwnd) = native::find_hud() {
+                        native::round_window_multi(hwnd, &region);
+                    }
+                    self.last_region = region;
+                }
+                // Move only when the target differs. During a card drag the
+                // drag handler owns the position (cfg is updated to match
+                // first); popups are open only while the card is not
+                // interactive.
+                if let Some(hwnd) = native::find_hud() {
+                    let ppp = ctx.pixels_per_point();
+                    let target = (
+                        (window_origin.x * ppp).round() as i32,
+                        (window_origin.y * ppp).round() as i32,
+                    );
+                    if native::window_pos_px(hwnd) != Some(target) {
+                        native::set_window_pos(hwnd, target.0, target.1);
+                    }
                 }
             }
         }
@@ -3336,50 +4018,45 @@ impl eframe::App for App {
                 }
             });
 
-        // --- Dismissal: focus loss after a grace period, like the old
-        // in-window popups; a focus flicker at open time cannot close them. ---
-        let grace = std::time::Duration::from_millis(400);
-        if self.panel_open {
-            let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-            if focused {
-                self.panel_had_focus = true;
-            } else if self.panel_had_focus {
-                let elapsed = self.panel_opened_at.elapsed();
-                if elapsed > grace {
-                    self.close_panel(ctx);
-                } else {
-                    ctx.request_repaint_after(grace - elapsed);
-                }
-            }
-        }
+        // --- Dismissal is click-based only (outside click above, Escape
+        // below). The old focus-loss grace close killed the panel while the
+        // user was still reading it: the HUD rarely holds foreground when
+        // opened from the tray (another app keeps it), so the focus flicker
+        // dismissed settings mid-interaction and the rows the user aimed at
+        // vanished. ---
 
-        // --- Keyboard: Escape closes the panel; on a bare card it quits. ---
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.panel_open {
-                self.close_panel(ctx);
+        // --- Keyboard: Escape closes the panel; on a bare card it quits.
+        // F2 toggles the panel. The decision table is pure and tested. ---
+        let pressed_key = ctx.input(|i| {
+            if i.key_pressed(egui::Key::Escape) {
+                Some(egui::Key::Escape)
+            } else if i.key_pressed(egui::Key::F2) {
+                Some(egui::Key::F2)
             } else {
-                #[cfg(windows)]
-                unsafe {
-                    win_tray::remove();
-                }
-                log::info("exit (escape)");
-                save_config(&self.cfg);
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                None
             }
-        }
-
-        // --- Keyboard: F2 toggles the settings panel. ---
-        if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
-            if self.panel_open {
-                self.close_panel(ctx);
-            } else {
-                let outer_min = ctx
-                    .input(|i| i.viewport().outer_rect.map(|r| r.min))
-                    .unwrap_or(Pos2::new(self.cfg.x, self.cfg.y));
-                let anchor =
-                    outer_min.to_vec2() + Vec2::new(16.0 * self.scale(), 40.0 * self.scale());
-                log::info("panel opened (f2)");
-                self.open_panel(ctx, anchor);
+        });
+        if let Some(action) = pressed_key.and_then(|key| key_action(key, self.panel_open)) {
+            match action {
+                KeyAction::ClosePanel => self.close_panel(ctx),
+                KeyAction::OpenPanel => {
+                    let outer_min = ctx
+                        .input(|i| i.viewport().outer_rect.map(|r| r.min))
+                        .unwrap_or(Pos2::new(self.cfg.x, self.cfg.y));
+                    let anchor =
+                        outer_min.to_vec2() + Vec2::new(16.0 * self.scale(), 40.0 * self.scale());
+                    log::info("panel opened (f2)");
+                    self.open_panel(ctx, anchor);
+                }
+                KeyAction::Quit => {
+                    #[cfg(windows)]
+                    unsafe {
+                        win_tray::remove();
+                    }
+                    log::info("exit (escape)");
+                    save_config(&self.cfg);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
             }
         }
     }
@@ -3504,28 +4181,29 @@ fn main() -> eframe::Result<()> {
     }));
     // CLI args first — these never need the single-instance lock.
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    let cli = parse_cli(&args);
+    if cli.version {
         println!("basalt-monitor {}", VERSION);
         return Ok(());
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if cli.help {
         println!(
-            "用法: basalt-monitor [--version] [--reset] [--settings]\n\
-             Basalt prefill / decode 吞吐悬浮小组件。\n\
-             右键卡片可打开菜单与设置（服务地址、字体大小、皮肤）。\n\
-             --settings 启动时直接打开设置面板（测试/排障用）。\n\
-             配置: {}/basalt-monitor.json（位置、置顶、地址、字体、皮肤）",
-            dirs::config_dir()
-                .map(|d| d.display().to_string())
-                .unwrap_or_else(|| "~/.config".to_string())
+            "{}",
+            help_text(
+                &dirs::config_dir()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| "~/.config".to_string())
+            )
         );
         return Ok(());
     }
-    if args.iter().any(|a| a == "--reset") {
+    if cli.reset {
         if let Some(p) = state_path() {
             let _ = std::fs::remove_file(p);
         }
-        println!("已清除保存的配置（位置、置顶、地址、字体、皮肤）。");
+        println!(
+            "已清除保存的配置（位置、置顶、服务地址、字体、字重、皮肤、开机启动、任务栏、主窗口）。"
+        );
         return Ok(());
     }
 
@@ -3540,7 +4218,7 @@ fn main() -> eframe::Result<()> {
 
     let cfg = load_config();
     apply_autostart(cfg.autostart);
-    let open_settings = args.iter().any(|a| a == "--settings");
+    let open_settings = cli.settings;
     log::info(&format!(
         "start v{} font={:.1} host={}:{} pinned={} skin={:?}",
         VERSION, cfg.font_size, cfg.host, cfg.port, cfg.pinned, cfg.skin
@@ -3591,7 +4269,9 @@ fn main() -> eframe::Result<()> {
                 let mut fails: u32 = 0;
                 loop {
                     let snap = {
-                        let g = server_thread.lock().unwrap();
+                        // Poison-tolerant: the panic isolation below must
+                        // not be defeated by a poisoned lock.
+                        let g = server_thread.lock().unwrap_or_else(|e| e.into_inner());
                         ServerCfg {
                             host: g.host.clone(),
                             port: g.port,
@@ -3600,20 +4280,24 @@ fn main() -> eframe::Result<()> {
                     // One bad iteration (including a panic from a
                     // dependency) must not kill the poller thread: the card
                     // would otherwise freeze on stale metrics forever.
+                    // summarize runs inside the same catch_unwind so a panic
+                    // during aggregation is isolated too (spec F6) — this
+                    // requires the unwind panic strategy in release builds
+                    // (see [profile.release] in Cargo.toml).
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        fetch_metrics(&snap)
+                        fetch_metrics(&snap).map(|m| summarize(&m))
                     }));
                     let mut s = match outcome {
-                        Ok(Ok(m)) => {
+                        Ok(Ok(sum)) => {
                             if fails > 0 {
                                 log::info(&format!("poll recovered after {} failures", fails));
                             }
                             fails = 0;
-                            summarize(&m)
+                            sum
                         }
                         Ok(Err(e)) => {
                             fails += 1;
-                            if fails == 1 || fails % 60 == 0 {
+                            if should_log_failure(fails) {
                                 log::warn(&format!("poll failed: {}", e));
                             }
                             Summary {
@@ -3638,7 +4322,7 @@ fn main() -> eframe::Result<()> {
                         }
                     };
                     s.updated_at = std::time::Instant::now();
-                    *summary_thread.lock().unwrap() = s;
+                    *summary_thread.lock().unwrap_or_else(|e| e.into_inner()) = s;
                     ctx.request_repaint();
                     std::thread::sleep(POLL_INTERVAL);
                 }
@@ -3864,10 +4548,10 @@ mod tests {
 
     #[test]
     fn panel_dimensions_follow_shared_metrics() {
-        // Two action rows + six settings rows + footer + two separators
+        // Two action rows + seven settings rows + footer + two separators
         // + top/bottom padding, all from the shared scale table.
         let expected_h = 2.0 * MENU_ROW_H
-            + 6.0 * SETTINGS_ROW_H
+            + 7.0 * SETTINGS_ROW_H
             + 32.0
             + 2.0 * (2.0 * SPACE_XS + 1.0)
             + 2.0 * SPACE_S;
@@ -3935,5 +4619,421 @@ mod tests {
         let name = instance_mapping_name();
         assert_eq!(name.last(), Some(&0));
         assert_eq!(name.len(), "basalt-monitor-hud".len() + 1);
+    }
+
+    // ------------------------------------------------------- F4/F5: visibility state machine
+    // Regression anchors for the v2.1.24 mirror desync: the decision must
+    // come from the window's real visibility, never from the App mirror.
+
+    #[test]
+    fn vis_transition_table() {
+        // (actual_visible, intent) -> (new_hidden, win32 command)
+        let cases = [
+            (false, VisIntent::Show, false, Some(Win32Vis::Show)),
+            (true, VisIntent::Show, false, None),
+            (false, VisIntent::Hide, true, None),
+            (true, VisIntent::Hide, true, Some(Win32Vis::Hide)),
+            (false, VisIntent::Toggle, false, Some(Win32Vis::Show)),
+            (true, VisIntent::Toggle, true, Some(Win32Vis::Hide)),
+        ];
+        for (actual, intent, want_hidden, want_cmd) in cases {
+            assert_eq!(
+                decide_vis(actual, intent),
+                (want_hidden, want_cmd),
+                "actual={actual:?} intent={intent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vis_desync_regressions() {
+        // v2.1.24 bug class: the panel hid the window (egui-side) while the
+        // App mirror still said "shown"; the tray toggle then re-hid the
+        // already-hidden window. Real-hidden -> Toggle SHOWS.
+        assert_eq!(
+            decide_vis(false, VisIntent::Toggle),
+            (false, Some(Win32Vis::Show))
+        );
+        // Show/Hide intents ignore any mirror state — the window's real
+        // visibility is the only input that matters.
+        for actual in [false, true] {
+            assert_eq!(
+                decide_vis(actual, VisIntent::Show),
+                (
+                    false,
+                    if actual { None } else { Some(Win32Vis::Show) }
+                )
+            );
+            assert_eq!(
+                decide_vis(actual, VisIntent::Hide),
+                (
+                    true,
+                    if actual { Some(Win32Vis::Hide) } else { None }
+                )
+            );
+        }
+    }
+
+    // ------------------------------------------------------- F11: CLI + help
+
+    #[test]
+    fn cli_flags_table() {
+        fn flags(args: &[&str]) -> CliFlags {
+            parse_cli(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        }
+        assert_eq!(flags(&[]), CliFlags::default());
+        assert!(flags(&["--version"]).version);
+        assert!(flags(&["-V"]).version);
+        assert!(flags(&["--help"]).help);
+        assert!(flags(&["-h"]).help);
+        assert!(flags(&["--reset"]).reset);
+        assert!(flags(&["--settings"]).settings);
+        // Order independent; unknown arguments ignored; flags combine.
+        let f = flags(&["--settings", "junk", "-V"]);
+        assert!(f.settings && f.version && !f.help && !f.reset);
+    }
+
+    #[test]
+    fn help_text_documents_the_current_surface() {
+        let h = help_text("C:/cfg");
+        assert!(h.contains("basalt-monitor"));
+        assert!(h.contains("--settings"));
+        assert!(h.contains("--reset"));
+        assert!(h.contains("F2"), "the panel shortcut must be documented");
+        assert!(h.contains("托盘"), "the tray menu must be documented");
+        assert!(h.contains("任务栏"), "the taskbar strip must be documented");
+        assert!(h.contains("字重"), "the font weight row must be documented");
+        assert!(h.contains("C:/cfg"), "the config path is injected");
+        // The stale v2.1.24 claim (right-click opens a menu) must be gone.
+        assert!(!h.contains("右键卡片可打开菜单"));
+    }
+
+    // ------------------------------------------------------- F2: panel geometry + controls
+
+    #[test]
+    fn panel_rect_rise_and_hit_area() {
+        let anchor = Pos2::new(100.0, 50.0);
+        // Just opened: the surface still sits 12 pt above its final spot.
+        let (rect0, prog0) = panel_rect_at(anchor, Duration::ZERO, 1.0);
+        assert!(prog0 < 0.01);
+        assert!((rect0.min.y - 62.0).abs() < 1e-3);
+        assert_eq!(rect0.min.x, 100.0);
+        // After the 180 ms rise the surface sits exactly at the anchor.
+        let (rect1, prog1) = panel_rect_at(anchor, Duration::from_millis(180), 1.0);
+        assert_eq!(prog1, 1.0);
+        assert_eq!(rect1.min.to_vec2(), Vec2::new(100.0, 50.0));
+        assert_eq!(rect1.size(), Vec2::new(panel_width(1.0), panel_height(1.0)));
+        // The whole painted surface is the hit area: clicks on the panel's
+        // own padding, separator lines or row gaps keep it open (v2.1.24
+        // checked only the inner rects and closed on those).
+        assert!(rect1.contains(rect1.min + Vec2::new(2.0, 2.0)));
+        assert!(rect1.contains(rect1.center()));
+        assert!(rect1.contains(rect1.max - Vec2::new(1.0, 1.0)));
+        assert!(!rect1.contains(rect1.max + Vec2::new(1.0, 1.0)));
+        // The rise scales with k.
+        let (rects, _) = panel_rect_at(anchor, Duration::ZERO, 2.0);
+        assert!((rects.min.y - 74.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn settings_rows_stack_in_order() {
+        let group = Rect::from_min_max(Pos2::new(10.0, 100.0), Pos2::new(310.0, 408.0));
+        let row_h = 44.0;
+        for i in 0..7 {
+            let r = settings_row_rect(group, i, row_h);
+            assert_eq!(r.top(), 100.0 + i as f32 * row_h);
+            assert_eq!(r.bottom(), 100.0 + (i + 1) as f32 * row_h);
+            assert_eq!(r.left(), 10.0);
+            assert_eq!(r.right(), 310.0);
+        }
+        // Rows never overlap and the last one ends exactly at the group bottom.
+        assert_eq!(settings_row_rect(group, 6, row_h).bottom(), group.bottom());
+    }
+
+    #[test]
+    fn numeric_field_filter() {
+        assert_eq!(sanitize_numeric("12ab34"), "1234");
+        assert_eq!(sanitize_numeric("123456"), "12345"); // u16 range: five digits
+        assert_eq!(sanitize_numeric("abc"), "");
+        assert_eq!(sanitize_numeric(""), "");
+        // Non-ASCII digits are rejected too (the field is ASCII-only).
+        assert_eq!(sanitize_numeric("１２３"), "");
+    }
+
+    #[test]
+    fn slider_mapping_snaps_and_clamps() {
+        assert_eq!(slider_value_at(0.0, 10.0, 20.0), 10.0);
+        assert_eq!(slider_value_at(1.0, 10.0, 20.0), 20.0);
+        assert_eq!(slider_value_at(0.5, 10.0, 20.0), 15.0);
+        // 0.1 granularity.
+        assert_eq!(slider_value_at(0.34, 10.0, 20.0), 13.4);
+        // Out-of-range fractions clamp into the range.
+        assert_eq!(slider_value_at(-2.0, 10.0, 20.0), 10.0);
+        assert_eq!(slider_value_at(3.0, 10.0, 20.0), 20.0);
+    }
+
+    // ------------------------------------------------------- F1: placement + anchor
+
+    #[test]
+    fn top_right_placement() {
+        // 2560 pt wide monitor, 264 pt card: right edge keeps a 40 pt margin.
+        let (x, y) = top_right_pos(Vec2::new(2560.0, 1440.0), 264.0);
+        assert_eq!(x, 2560.0 - 264.0 - 40.0);
+        assert_eq!(y, 60.0);
+        // A card wider than the monitor clamps to the left edge, never negative.
+        let (x2, _) = top_right_pos(Vec2::new(200.0, 1080.0), 264.0);
+        assert_eq!(x2, 0.0);
+    }
+
+    #[test]
+    fn anchor_clamp_stays_on_monitor() {
+        let size = Vec2::new(320.0, 400.0);
+        let ms = Vec2::new(1920.0, 1080.0);
+        assert_eq!(clamp_anchor(Vec2::new(-50.0, -20.0), size, ms), Vec2::new(0.0, 0.0));
+        assert_eq!(
+            clamp_anchor(Vec2::new(5000.0, 5000.0), size, ms),
+            Vec2::new(1920.0 - 320.0, 1080.0 - 400.0)
+        );
+        // Inside: untouched.
+        assert_eq!(clamp_anchor(Vec2::new(100.0, 100.0), size, ms), Vec2::new(100.0, 100.0));
+        // Panel bigger than the monitor: clamps to 0 rather than negative.
+        assert_eq!(
+            clamp_anchor(Vec2::new(10.0, 10.0), Vec2::new(3000.0, 2000.0), ms),
+            Vec2::new(0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn union_clamp_keeps_whole_window_on_screen() {
+        let ms = Vec2::new(1707.0, 960.0);
+        let size = Vec2::new(493.0, 637.0);
+        // Saved card pos near the right border: union min overflows the
+        // monitor (1245 + 493 > 1707); the clamp pulls the union left.
+        let out = clamp_union_origin(Vec2::new(1245.0, 323.0), size, ms);
+        assert_eq!(out, Vec2::new(1707.0 - 493.0, 323.0));
+        assert!(out.x + size.x <= ms.x);
+        assert!(out.y + size.y <= ms.y);
+    }
+
+    #[test]
+    fn union_clamp_leaves_fitting_positions_alone() {
+        let ms = Vec2::new(1707.0, 960.0);
+        let p = Vec2::new(100.0, 200.0);
+        assert_eq!(clamp_union_origin(p, Vec2::new(381.0, 162.0), ms), p);
+    }
+
+    #[test]
+    fn union_clamp_handles_union_bigger_than_monitor() {
+        let ms = Vec2::new(800.0, 600.0);
+        assert_eq!(
+            clamp_union_origin(Vec2::new(500.0, 500.0), Vec2::new(900.0, 700.0), ms),
+            Vec2::new(0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn panel_rect_to_local_matches_pointer_space() {
+        let rect = Rect::from_min_size(Pos2::new(460.0, 132.0), Vec2::new(460.0, 640.0));
+        // Screen-space rect with a window at (431, 69) pts: a pointer at
+        // window-local (207, 598) must test against the translated rect.
+        let local = panel_rect_to_local(rect, Some(Vec2::new(431.0, 69.0)));
+        assert_eq!(local.min, Pos2::new(29.0, 63.0));
+        assert!(local.contains(Pos2::new(207.3, 598.0)));
+        assert!(!local.contains(Pos2::new(900.0, 598.0)));
+        // No outer rect: rect passes through untouched.
+        assert_eq!(panel_rect_to_local(rect, None), rect);
+    }
+
+    #[test]
+    fn surface_parts_follows_hidden_card_and_open_panel() {
+        let card = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(380.0, 160.0));
+        let panel = Rect::from_min_size(Pos2::new(40.0, -600.0), Vec2::new(400.0, 640.0));
+        // Both visible: card first, then panel.
+        let p = surface_parts(false, card, Some(panel), 17.0, 26.0);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].0, card);
+        assert_eq!(p[1].0, panel);
+        // Hidden card with the panel open: panel only, window stays up.
+        let p = surface_parts(true, card, Some(panel), 17.0, 26.0);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].0, panel);
+        // Hidden card and no panel: nothing to paint, window hides.
+        assert!(surface_parts(true, card, None, 17.0, 26.0).is_empty());
+        // Visible card, no panel: card only.
+        let p = surface_parts(false, card, None, 17.0, 26.0);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].0, card);
+    }
+
+    // ------------------------------------------------------- F6: poller logic
+
+    #[test]
+    fn failure_log_throttle() {
+        assert!(should_log_failure(1));
+        for n in 2..60 {
+            assert!(!should_log_failure(n), "n={n}");
+        }
+        assert!(should_log_failure(60));
+        assert!(!should_log_failure(61));
+        assert!(should_log_failure(120));
+    }
+
+    #[test]
+    fn stale_watchdog_gate() {
+        assert!(!stale_warn_due(7.9, 999.0)); // fresh enough
+        assert!(stale_warn_due(8.0, 60.0)); // stale + throttle elapsed
+        assert!(!stale_warn_due(8.0, 59.0)); // stale but warned recently
+        assert!(!stale_warn_due(0.5, 999.0));
+    }
+
+    #[test]
+    fn fmt_rate_boundaries() {
+        assert_eq!(fmt_rate(0.0, true), "0.0");
+        assert_eq!(fmt_rate(9.9, true), "9.9");
+        assert_eq!(fmt_rate(10.0, true), "10");
+        assert_eq!(fmt_rate(999.0, true), "999");
+        assert_eq!(fmt_rate(1000.0, true), "1.0k");
+        assert_eq!(fmt_rate(9999.0, true), "10.0k");
+        // "have" gates the em-dash: no value, no number.
+        assert_eq!(fmt_rate(123.0, false), "—");
+    }
+
+    #[test]
+    fn summarize_unknown_state_is_idle() {
+        let m = metrics(r#"{"live":{"state":"weird"}}"#);
+        assert_eq!(summarize(&m).state, State::Idle);
+    }
+
+    #[test]
+    fn summarize_empty_payload_is_quiet_idle() {
+        let s = summarize(&metrics("{}"));
+        assert_eq!(s.state, State::Idle);
+        assert_eq!(s.pp, 0.0);
+        assert!(!s.pp_live && !s.tg_live);
+        assert!(s.model.is_empty());
+        assert!(s.gpu.is_empty());
+        assert!(s.phase.is_empty());
+    }
+
+    #[test]
+    fn summarize_model_prefers_engine() {
+        let m = metrics(
+            r#"{"engine":{"model":"engine-model"},"live":{"model":"live-model"}}"#,
+        );
+        assert_eq!(summarize(&m).model, "engine-model");
+        let m2 = metrics(r#"{"live":{"model":"live-model"}}"#);
+        assert_eq!(summarize(&m2).model, "live-model");
+        let m3 = metrics("{}");
+        assert_eq!(summarize(&m3).model, "");
+    }
+
+    #[test]
+    fn summarize_live_rates_need_matching_state() {
+        // Generating takes tok_s; a reading-only prefill is ignored.
+        let m = metrics(
+            r#"{"live":{"state":"generating","tok_s":12.5,"prefill_tok_s_mean":99.0}}"#,
+        );
+        let s = summarize(&m);
+        assert!(s.tg_live);
+        assert_eq!(s.tg, 12.5);
+        assert!(!s.pp_live);
+        // Reading takes prefill; a zero/negative live value is skipped.
+        let m2 = metrics(r#"{"live":{"state":"reading","prefill_tok_s_mean":0.0,"tok_s":5.0}}"#);
+        let s2 = summarize(&m2);
+        assert!(!s2.pp_live);
+        assert!(!s2.tg_live);
+    }
+
+    #[test]
+    fn summarize_min_read_boundary() {
+        // 512 qualifying tokens over 256 ms -> 2000 tok/s.
+        let ok = metrics(r#"{"requests":[{"prompt_tokens":512,"reused":0,"prompt_ms":256.0}]}"#);
+        assert_eq!(summarize(&ok).pp, 2000.0);
+        // 511 tokens: below MIN_READ, skipped.
+        let small =
+            metrics(r#"{"requests":[{"prompt_tokens":511,"reused":0,"prompt_ms":10.0}]}"#);
+        assert_eq!(summarize(&small).pp, 0.0);
+    }
+
+    // ------------------------------------------------------- F3/F12: skin + state tokens
+
+    #[test]
+    fn skin_resolution() {
+        assert!(effective_light_of(SkinMode::Light, false));
+        assert!(!effective_light_of(SkinMode::Dark, true));
+        assert!(effective_light_of(SkinMode::System, true));
+        assert!(!effective_light_of(SkinMode::System, false));
+    }
+
+    #[test]
+    fn state_labels_and_colors() {
+        assert_eq!(state_text(State::Idle), "空闲");
+        assert_eq!(state_text(State::Reading), "读提示词");
+        assert_eq!(state_text(State::Generating), "生成中");
+        assert_eq!(state_text(State::Loading), "加载中");
+        assert_eq!(state_text(State::Offline), "离线");
+        for light in [false, true] {
+            let p = palette(light);
+            // Every state maps to its documented palette token.
+            assert_eq!(state_color(State::Offline, &p), p.off);
+            assert_eq!(state_color(State::Generating, &p), p.gen);
+            assert_eq!(state_color(State::Reading, &p), p.read);
+            assert_eq!(state_color(State::Loading, &p), p.accent);
+            assert_eq!(state_color(State::Idle, &p), p.idle_dot);
+        }
+    }
+
+    // ------------------------------------------------------- F7: config migration table
+
+    #[test]
+    fn config_hud_hidden_defaults_and_roundtrips() {
+        let old = parse_config(
+            r#"{"x":0.0,"y":0.0,"pinned":true,"host":"h","port":1,"font_size":14.0}"#,
+        )
+        .unwrap();
+        assert!(!old.hud_hidden, "configs without the field keep the visible default");
+        let hidden = parse_config(
+            r#"{"x":0.0,"y":0.0,"pinned":true,"host":"h","port":1,"font_size":14.0,"hud_hidden":true}"#,
+        )
+        .unwrap();
+        assert!(hidden.hud_hidden);
+        let s = serde_json::to_string(&hidden).unwrap();
+        assert!(s.contains("\"hud_hidden\":true"));
+        assert!(parse_config(&s).unwrap().hud_hidden);
+    }
+
+    #[test]
+    fn weight_and_skin_serialize_with_stable_names() {
+        let base = r#"{"x":0.0,"y":0.0,"pinned":true,"host":"h","port":1,"font_size":14.0"#;
+        for (w, name) in [
+            (Weight::Regular, "Regular"),
+            (Weight::Medium, "Medium"),
+            (Weight::Bold, "Bold"),
+        ] {
+            let c =
+                parse_config(&format!(r#"{},"weight":"{}"}}"#, base, name)).expect(name);
+            assert_eq!(c.weight, w);
+        }
+        for (s, name) in [
+            (SkinMode::Dark, "Dark"),
+            (SkinMode::Light, "Light"),
+            (SkinMode::System, "System"),
+        ] {
+            let c =
+                parse_config(&format!(r#"{},"skin":"{}"}}"#, base, name)).expect(name);
+            assert_eq!(c.skin, s);
+        }
+        // Unknown enum values are rejected rather than silently defaulted.
+        assert!(parse_config(&format!(r#"{},"weight":"Heavy"}}"#, base)).is_none());
+        assert!(parse_config(&format!(r#"{},"skin":"Neon"}}"#, base)).is_none());
+    }
+
+    #[test]
+    fn explicit_skin_wins_over_legacy_light() {
+        let c = parse_config(
+            r#"{"x":0.0,"y":0.0,"pinned":true,"host":"h","port":1,"font_size":14.0,"light":true,"skin":"Dark"}"#,
+        )
+        .unwrap();
+        assert_eq!(c.skin, SkinMode::Dark);
     }
 }

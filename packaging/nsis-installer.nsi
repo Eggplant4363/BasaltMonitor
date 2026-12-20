@@ -1,7 +1,8 @@
 ﻿; Basalt Monitor — Windows installer (NSIS 3)
 ;
 ; 构建(在项目根目录执行):
-;   makensis packaging\nsis-installer.nsi
+;   pwsh packaging\make-installer.ps1        ; 版本号自动取自 Cargo.toml
+;   makensis packaging\nsis-installer.nsi    ; 手动构建,使用下方默认版本
 ; 产物: dist\BasaltMonitor-<版本>-setup.exe
 ;
 ; 按用户安装($LOCALAPPDATA\Programs\BasaltMonitor),免管理员权限。

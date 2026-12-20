@@ -21,8 +21,11 @@ Basalt 的 prefill / decode 吞吐悬浮小组件，跨平台版本（Windows / 
 ## 功能
 
 - 置顶开关、鼠标拖动，窗口位置与置顶状态持久化
-- 卡片齿轮图标 / 右键卡片：弹出统一面板（快捷动作与设置同处一块浮层，卡片原位不动）
-- 面板内容：置顶、重置位置、服务地址、字体大小（10–28 pt，卡片同步缩放）、深色 / 浅色皮肤、恢复默认、退出，改动即时生效
+- 卡片齿轮图标 / 右键卡片 / F2 / 托盘菜单：弹出统一面板（快捷动作与设置同处一块浮层，卡片原位不动）
+- 面板内容：置顶、重置位置、服务地址、字体大小（10–28 pt，卡片同步缩放）、字重（常规 / 中等 / 加粗）、皮肤（深色 / 浅色 / 跟随系统）、开机启动、任务栏条、主窗口显隐、恢复默认、退出，改动即时生效
+- 系统托盘：右键图标弹出菜单（打开设置 / 显示或隐藏悬浮窗 / 退出），双击图标打开设置面板；系统主题切换时「跟随系统」皮肤自动刷新
+- 键盘：Esc 关闭面板（面板未开时退出程序），F2 切换面板；面板打开时左右方向键微调字体
+- Windows 任务栏条：在任务栏空白处实时显示 PP / TG 速率（设置面板中开关）
 - 随系统自启（各平台配置见下文）
 - 单实例锁，防止多开重叠
 
@@ -35,25 +38,31 @@ cargo build --release    # 编译出 target/release/basalt-monitor（Windows 下
 cargo install --path .   # 安装到 ~/.cargo/bin
 ```
 
-Release 构建已开启 `opt-level = "z"`、LTO、`strip`，产物体积约 4 MB。
+Release 构建已开启 `opt-level = "z"`、LTO、`strip`，产物体积约 5 MB
+（`panic = "unwind"`：轮询线程的 panic 隔离依赖 unwind 策略，abort 下
+`catch_unwind` 形同虚设）。
 
 ### Windows 安装包
 
 用 NSIS 脚本 `packaging/nsis-installer.nsi` 生成 setup.exe（按用户安装、免管理员）：
 
 ```powershell
-makensis packaging\nsis-installer.nsi   # 产物: dist\BasaltMonitor-<版本>-setup.exe
+pwsh packaging\make-installer.ps1   # 版本号自动取自 Cargo.toml
+# 产物: dist\BasaltMonitor-<版本>-setup.exe
+# 手动构建（使用 nsi 内默认版本）：makensis packaging\nsis-installer.nsi
 ```
 
 ## 使用
 
 ```sh
 basalt-monitor              # 启动
-basalt-monitor --reset      # 清除保存的窗口位置与置顶状态
+basalt-monitor --settings   # 启动时直接打开设置面板（测试/排障用）
+basalt-monitor --reset      # 清除保存的配置（位置、置顶、服务地址、字体、字重、皮肤、开机启动、任务栏、主窗口）
 basalt-monitor --version    # 打印版本号
+basalt-monitor --help       # 显示帮助
 ```
 
-配置文件（窗口位置、置顶状态、服务地址、字体大小、皮肤；单实例锁文件同目录）：
+配置文件（窗口位置、置顶状态、服务地址、字体大小、字重、皮肤、开机启动、任务栏条、主窗口显隐；单实例锁文件同目录）：
 
 - Windows：`%APPDATA%\basalt-monitor.json`
 - Linux：`~/.config/basalt-monitor.json`
@@ -99,10 +108,19 @@ MIT，见 [LICENSE](LICENSE)。
 
 ## Font subset maintenance
 
-fonts/noto-sc.ttf is a ~23 KB subset of Noto Sans SC covering every CJK
-string in src/main.rs. egui renders missing glyphs as tofu, so after adding
-Chinese UI text regenerate the subset:
+The app bundles three ~36 KB subsets of Noto Sans SC —
+`fonts/noto-sc-{400,500,700}.ttf` (Regular / Medium / Bold) — covering every
+non-ASCII character in src/main.rs (CJK ideographs **and** UI punctuation
+such as the em-dash the card shows for unknown rates). egui renders missing
+glyphs as tofu, so after adding Chinese UI text regenerate all three:
 
-    python scripts/make_font_subset.py <NotoSansSC-Regular.otf>
+    pwsh packaging/make-font.ps1 -SourceDir <dir-with-NotoSansSC-{Regular,Medium,Bold}.otf>
 
-(full font: notofonts/noto-cjk, Sans/SubsetOTF/SC).
+The script subsets each weight, regenerates `packaging/font_chars.txt` and
+runs `packaging/verify_font.py` (hard-fails on any drift between source,
+chars file and font cmaps). Full source fonts: notofonts/noto-cjk,
+Sans/OTF/SimplifiedChinese. Individual steps:
+
+    python scripts/make_font_subset.py <NotoSansSC-Regular.otf> 400   # one weight
+    python scripts/make_font_subset.py --chars-only                 # chars file only
+    python packaging/verify_font.py                                 # verify only

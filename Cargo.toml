@@ -1,8 +1,8 @@
-﻿[package]
+[package]
 name = "basalt-monitor"
-version = "2.1.14"
+version = "2.1.25"
 edition = "2021"
-description = "Basalt prefill/decode throughput HUD 鈥?cross-platform (Windows/Linux/macOS)"
+description = "Basalt prefill/decode throughput HUD — cross-platform (Windows/Linux/macOS)"
 license = "MIT"
 
 [dependencies]
@@ -28,5 +28,9 @@ winres = "0.1"
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+# unwind (the Rust default), NOT abort: the poller's catch_unwind panic
+# isolation (spec F6) is a no-op under abort — a dependency panic would
+# take the whole process down instead of one poll iteration. The size cost
+# is small; correctness of the isolation promise wins.
+panic = "unwind"
 strip = true
