@@ -27,7 +27,6 @@ use std::time::Duration;
 // (-DAPP_VERSION), so binary, crate and installer can never drift apart.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-const MIN_READ: i64 = 512;
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8080;
@@ -509,7 +508,10 @@ fn summarize(m: &Metrics) -> Summary {
                 let reused = r.reused.unwrap_or(0);
                 let readn = prompt - reused;
                 if let Some(ms) = r.prompt_ms {
-                    if ms > 0.0 && readn >= MIN_READ {
+                    // Any request that really read tokens is history, however
+                    // small the read: cache-heavy traffic must still show a
+                    // rate instead of the em-dash placeholder.
+                    if ms > 0.0 && readn > 0 {
                         s.pp = readn as f64 / (ms / 1000.0);
                         break;
                     }
@@ -1492,11 +1494,12 @@ fn setup_fonts(ctx: &egui::Context, weight: Weight) {
 mod taskbar_strip {
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{Arc, Mutex};
-    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint,
-        FillRect, GetDC, GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, PAINTSTRUCT,
-        PS_NULL, ReleaseDC, RoundRect, SetPixelV,
+        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
+        FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, GetTextMetricsW,
+        InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, Polygon, PS_NULL, PS_SOLID, ReleaseDC,
+        RoundRect, SetPixelV,
         SelectObject, SetBkMode, SetTextColor, TextOutW,
     };
     use windows_sys::Win32::Graphics::Gdi::TEXTMETRICW;
@@ -1526,7 +1529,6 @@ mod taskbar_strip {
     const RED: COLORREF = 0x004D4DF0;
     /// Argus taskbar_draw.rs colors(): dark theme dims names to 0.78 and
     /// units to 0.6 of the run color, alpha-blended over the pill bg.
-    const NAME_WHITE: COLORREF = 0x00C7C7C7;
     const NAME_CYAN: COLORREF = 0x00BCAE48;
     const UNIT_CYAN: COLORREF = 0x009D9243;
     const NAME_PINK: COLORREF = 0x007E58C7;
@@ -1544,6 +1546,14 @@ mod taskbar_strip {
     const GAP_L: f32 = 5.;
     const INSIDE_L: f32 = 9.;
     const DOT_L: f32 = 7.;
+    /// Side of the status pill's icon box (a touch wider than the dot).
+    const ICON_L: f32 = 10.;
+    /// Icon kinds for draw_icon.
+    const ICON_BARS: u8 = 0;
+    const ICON_DASH: u8 = 1;
+    const ICON_X: u8 = 2;
+    const ICON_RING: u8 = 3;
+    const ICON_ARROW: u8 = 4;
     const CAP_L: f32 = 30.;
     const NAME_L: f32 = 13.;
     const VALUE_L: f32 = 14.;
@@ -1555,7 +1565,7 @@ mod taskbar_strip {
     static SUMMARY: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
     struct Stats {
-        status: String,
+        icon: u8,
         status_color: COLORREF,
         pp: String,
         tg: String,
@@ -1564,7 +1574,7 @@ mod taskbar_strip {
     impl Stats {
         fn new() -> Self {
             Stats {
-                status: String::from("--"),
+                icon: ICON_DASH,
                 status_color: GRAY,
                 pp: String::from("--"),
                 tg: String::from("--"),
@@ -1656,6 +1666,9 @@ mod taskbar_strip {
 
     #[cfg(test)]
     mod layout_tests {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel,
+    };
         use super::*;
 
         #[test]
@@ -1729,10 +1742,10 @@ mod taskbar_strip {
             unsafe { sample(&mut stats, &summary) };
             let segs = unsafe { segs(&stats) };
             assert_eq!(segs.len(), 3);
-            // Status pill: the state dot plus the status word.
-            assert_eq!(segs[0].dot, Some(GREEN));
-            assert_eq!(segs[0].pieces.len(), 1);
-            assert_eq!(segs[0].pieces[0].1, "generating");
+            // Status pill: the icon glyph carries state and colour.
+            assert_eq!(segs[0].dot, None);
+            assert_eq!(segs[0].icon, Some((GREEN, ICON_BARS)));
+            assert!(segs[0].pieces.is_empty());
             // PP / TG pills: name, value, unit.
             assert_eq!(segs[1].pieces.len(), 3);
             assert_eq!(segs[1].pieces[0].1, "PP");
@@ -1752,7 +1765,7 @@ mod taskbar_strip {
             });
             let mut stats = Stats::new();
             unsafe { sample(&mut stats, &summary) };
-            assert_eq!(stats.status, "offline");
+            assert_eq!(stats.icon, ICON_X);
             assert_eq!(stats.status_color, RED);
             // No value and no live flag: the em-dash, not "0".
             assert_eq!(stats.pp, "—");
@@ -1764,24 +1777,95 @@ mod taskbar_strip {
             });
             let mut stats2 = Stats::new();
             unsafe { sample(&mut stats2, &summary2) };
-            assert_eq!(stats2.status, "idle");
+            assert_eq!(stats2.icon, ICON_DASH);
             assert_eq!(stats2.status_color, GRAY);
+        }
+
+        #[test]
+        fn sample_status_maps_state_to_icon() {
+            use std::sync::Mutex;
+            let cases = [
+                (crate::State::Offline, ICON_X),
+                (crate::State::Idle, ICON_DASH),
+                (crate::State::Reading, ICON_ARROW),
+                (crate::State::Generating, ICON_BARS),
+                (crate::State::Loading, ICON_RING),
+            ];
+            for (state, icon) in cases {
+                let summary = Mutex::new(crate::Summary {
+                    state,
+                    ..Default::default()
+                });
+                let mut stats = Stats::new();
+                unsafe { sample(&mut stats, &summary) };
+                assert_eq!(stats.icon, icon);
+            }
+        }
+
+        #[test]
+        fn draw_icon_paints_expected_pixels() {
+            // Offscreen DC: fill black, draw each glyph, probe known ink /
+            // empty pixels so every shape's geometry is covered without GUI.
+            unsafe {
+                let screen = GetDC(std::ptr::null_mut());
+                let mem = CreateCompatibleDC(screen);
+                let bmp = CreateCompatibleBitmap(screen, 60, 60);
+                SelectObject(mem, bmp as *mut _);
+                let black = CreateSolidBrush(0);
+                let cr = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 60,
+                    bottom: 60,
+                };
+                FillRect(mem, &cr, black);
+                let inked = |x: i32, y: i32| GetPixel(mem, x, y) != 0;
+                // Clear between glyphs so probes never read the previous one.
+                let clear = || FillRect(mem, &cr, black);
+                // box x=10, cy=30, s=30 -> bars bw=7 g=4.
+                draw_icon(mem, 0x00FFFFFF, ICON_BARS, 10, 30.0, 30.0);
+                assert!(inked(24, 30), "bars middle bar");
+                assert!(!inked(13, 15), "bars short bar top empty");
+                clear();
+                draw_icon(mem, 0x00FFFFFF, ICON_DASH, 10, 30.0, 30.0);
+                assert!(inked(25, 30), "dash centre");
+                assert!(!inked(25, 20), "dash above empty");
+                clear();
+                draw_icon(mem, 0x00FFFFFF, ICON_X, 10, 30.0, 30.0);
+                assert!(inked(10, 15), "x corner");
+                assert!(!inked(25, 20), "x between diagonals empty");
+                clear();
+                draw_icon(mem, 0x00FFFFFF, ICON_RING, 10, 30.0, 30.0);
+                assert!(inked(25, 15), "ring top edge");
+                assert!(!inked(25, 30), "ring hollow centre");
+                clear();
+                draw_icon(mem, 0x00FFFFFF, ICON_ARROW, 10, 30.0, 30.0);
+                assert!(inked(25, 38), "arrow inside triangle");
+                assert!(!inked(12, 38), "arrow outside triangle");
+                DeleteObject(black as *mut _);
+                DeleteObject(bmp as *mut _);
+                DeleteDC(mem);
+                ReleaseDC(std::ptr::null_mut(), screen);
+            }
         }
     }
 
     struct Seg {
         dot: Option<COLORREF>,
+        icon: Option<(COLORREF, u8)>,
         pieces: Vec<(COLORREF, String, Kind)>,
     }
 
     unsafe fn segs(stats: &Stats) -> Vec<Seg> {
         vec![
             Seg {
-                dot: Some(stats.status_color),
-                pieces: vec![(NAME_WHITE, stats.status.clone(), Kind::Name)],
+                dot: None,
+                icon: Some((stats.status_color, stats.icon)),
+                pieces: vec![],
             },
             Seg {
                 dot: Some(CYAN),
+                icon: None,
                 pieces: vec![
                     (NAME_CYAN, "PP".to_string(), Kind::Name),
                     (CYAN, stats.pp.clone(), Kind::Value),
@@ -1790,6 +1874,7 @@ mod taskbar_strip {
             },
             Seg {
                 dot: Some(PINK),
+                icon: None,
                 pieces: vec![
                     (NAME_PINK, "TG".to_string(), Kind::Name),
                     (PINK, stats.tg.clone(), Kind::Value),
@@ -1801,14 +1886,16 @@ mod taskbar_strip {
 
     unsafe fn sample(stats: &mut Stats, summary: &Mutex<crate::Summary>) {
         if let Ok(s) = summary.lock() {
-            stats.status = match s.state {
-                crate::State::Offline => "offline",
-                crate::State::Idle => "idle",
-                crate::State::Reading => "reading",
-                crate::State::Generating => "generating",
-                crate::State::Loading => "loading",
-            }
-            .to_string();
+            // The strip's status pill is a single vector icon (draw_icon);
+            // like the old dot the colour carries the state, and the full
+            // state word stays on the card where there is room for it.
+            stats.icon = match s.state {
+                crate::State::Offline => ICON_X,
+                crate::State::Idle => ICON_DASH,
+                crate::State::Reading => ICON_ARROW,
+                crate::State::Generating => ICON_BARS,
+                crate::State::Loading => ICON_RING,
+            };
             stats.status_color = match s.state {
                 crate::State::Generating => GREEN,
                 crate::State::Reading => ORANGE,
@@ -1832,6 +1919,9 @@ mod taskbar_strip {
         let mut pw = px(scale, INSIDE_L) * 2;
         if seg.dot.is_some() {
             pw += px(scale, DOT_L) + px(scale, GAP_L);
+        }
+        if seg.icon.is_some() {
+            pw += px(scale, ICON_L);
         }
         let mut size = std::mem::zeroed::<SIZE>();
         for (i, (_, text, kind)) in seg.pieces.iter().enumerate() {
@@ -1920,6 +2010,14 @@ mod taskbar_strip {
                 }
                 cx += dot + gap;
             }
+            if let Some((icon_c, icon_kind)) = seg.icon {
+                // The status pill's glyph: vector icon in the state colour,
+                // centred on the row mid-line inside an ICON_L box.
+                let s = px(scale, ICON_L) as f32;
+                let cy = row_h as f32 / 2.0 - 0.5;
+                draw_icon(hdc, icon_c, icon_kind, cx, cy, s);
+                cx += s.round() as i32;
+            }
             for (i, (color, text, kind)) in seg.pieces.iter().enumerate() {
                 let size = kind_size(*kind, scale);
                 let font = make_font(size, kind_weight(*kind));
@@ -1940,6 +2038,107 @@ mod taskbar_strip {
             }
             x += pw + gap;
         }
+    }
+
+    /// Vector status glyph for the status pill, drawn in `color` centred on
+    /// (x, cy) inside an s x s box: bars = generating, dash = idle, cross =
+    /// offline, ring = loading, arrow = reading. Shapes only; like the old
+    /// dot the colour carries the state.
+    unsafe fn draw_icon(
+        hdc: *mut std::ffi::c_void,
+        color: COLORREF,
+        kind: u8,
+        x: i32,
+        cy: f32,
+        s: f32,
+    ) {
+        let lw = ((s * 0.18).max(1.5)).round() as i32;
+        let brush = CreateSolidBrush(color);
+        let pen = CreatePen(PS_SOLID, lw, color);
+        let old_brush = SelectObject(hdc, brush as *mut _);
+        let old_pen = SelectObject(hdc, pen as *mut _);
+        let rect = |l: i32, t: i32, r: i32, b: i32| RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        match kind {
+            ICON_BARS => {
+                let bw = (s * 0.22).round() as i32;
+                let g = (s * 0.14).round() as i32;
+                for (i, h) in [0.55f32, 1.0, 0.75].iter().enumerate() {
+                    let bh = (s * h).round() as i32;
+                    let bx = x + (i as i32) * (bw + g);
+                    FillRect(
+                        hdc,
+                        &rect(
+                            bx,
+                            (cy - bh as f32 / 2.0).round() as i32,
+                            bx + bw,
+                            (cy + bh as f32 / 2.0).round() as i32 + 1,
+                        ),
+                        brush,
+                    );
+                }
+            }
+            ICON_DASH => {
+                FillRect(
+                    hdc,
+                    &rect(
+                        x,
+                        (cy - lw as f32 / 2.0).round() as i32,
+                        x + s.round() as i32,
+                        (cy + lw as f32 / 2.0).round() as i32 + 1,
+                    ),
+                    brush,
+                );
+            }
+            ICON_X => {
+                let x1 = x + s.round() as i32;
+                let y0 = (cy - s / 2.0).round() as i32;
+                let y1 = (cy + s / 2.0).round() as i32;
+                MoveToEx(hdc, x, y0, std::ptr::null_mut());
+                LineTo(hdc, x1, y1);
+                MoveToEx(hdc, x1, y0, std::ptr::null_mut());
+                LineTo(hdc, x, y1);
+            }
+            ICON_RING => {
+                // Outline-only ellipse: null brush so the pen draws the ring.
+                let null_brush = GetStockObject(5); // NULL_BRUSH
+                let old_null = SelectObject(hdc, null_brush as *mut _);
+                Ellipse(
+                    hdc,
+                    x,
+                    (cy - s / 2.0).round() as i32,
+                    x + s.round() as i32,
+                    (cy + s / 2.0).round() as i32,
+                );
+                SelectObject(hdc, old_null);
+            }
+            _ => {
+                // ICON_ARROW: filled triangle pointing down (tokens in).
+                let pts = [
+                    POINT {
+                        x: x + (s / 2.0).round() as i32,
+                        y: (cy + s / 2.0).round() as i32,
+                    },
+                    POINT {
+                        x,
+                        y: (cy - s * 0.2).round() as i32,
+                    },
+                    POINT {
+                        x: x + s.round() as i32,
+                        y: (cy - s * 0.2).round() as i32,
+                    },
+                ];
+                Polygon(hdc, pts.as_ptr(), 3);
+            }
+        }
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(brush as *mut _);
+        DeleteObject(pen as *mut _);
     }
 
     unsafe fn reposition(hwnd: HWND, stats: &Stats) {
@@ -4377,7 +4576,7 @@ mod tests {
                 {"prompt_tokens":9999,"reused":9000,"prompt_ms":50.0}]}"#,
         );
         let s = summarize(&m);
-        // 900-100 = 800 >= MIN_READ and ms > 0 -> 800 / 0.2 s.
+        // 900-100 = 800 real tokens over 0.2 s -> 4000 tok/s.
         assert_eq!(s.pp, 4000.0);
         assert!(!s.pp_live);
     }
@@ -4945,14 +5144,24 @@ mod tests {
     }
 
     #[test]
-    fn summarize_min_read_boundary() {
+    fn summarize_history_fallback_takes_any_real_read() {
         // 512 qualifying tokens over 256 ms -> 2000 tok/s.
         let ok = metrics(r#"{"requests":[{"prompt_tokens":512,"reused":0,"prompt_ms":256.0}]}"#);
         assert_eq!(summarize(&ok).pp, 2000.0);
-        // 511 tokens: below MIN_READ, skipped.
+        // A small but real read is still history: 40 tokens over 10 ms.
         let small =
-            metrics(r#"{"requests":[{"prompt_tokens":511,"reused":0,"prompt_ms":10.0}]}"#);
-        assert_eq!(summarize(&small).pp, 0.0);
+            metrics(r#"{"requests":[{"prompt_tokens":511,"reused":471,"prompt_ms":10.0}]}"#);
+        assert_eq!(summarize(&small).pp, 4000.0);
+        // Fully cached (readn == 0) contributes no prefill rate: skipped.
+        let cached =
+            metrics(r#"{"requests":[{"prompt_tokens":800,"reused":800,"prompt_ms":12.0}]}"#);
+        assert_eq!(summarize(&cached).pp, 0.0);
+        // A cached newest request does not mask an older real read.
+        let mixed = metrics(
+            r#"{"requests":[{"prompt_tokens":800,"reused":800,"prompt_ms":12.0},
+                {"prompt_tokens":900,"reused":0,"prompt_ms":100.0}]}"#,
+        );
+        assert_eq!(summarize(&mixed).pp, 9000.0);
     }
 
     // ------------------------------------------------------- F3/F12: skin + state tokens
