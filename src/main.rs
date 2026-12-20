@@ -624,6 +624,13 @@ struct Config {
     weight: Weight,
     #[serde(default = "default_taskbar_stats")]
     taskbar_stats: bool,
+    /// Per-pill visibility on the taskbar strip.
+    #[serde(default = "default_true")]
+    strip_status: bool,
+    #[serde(default = "default_true")]
+    strip_pp: bool,
+    #[serde(default = "default_true")]
+    strip_tg: bool,
     /// Keep the main window hidden on start (tray + taskbar strip only).
     #[serde(default)]
     hud_hidden: bool,
@@ -631,6 +638,10 @@ struct Config {
 }
 
 fn default_taskbar_stats() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 
@@ -646,6 +657,9 @@ impl Default for Config {
             skin: SkinMode::default(),
             weight: Weight::default(),
             taskbar_stats: true,
+            strip_status: true,
+            strip_pp: true,
+            strip_tg: true,
             hud_hidden: false,
             autostart: false,
         }
@@ -950,7 +964,7 @@ fn card_height(off: bool, s: &Summary, k: f32) -> f32 {
 /// place so the window size and the painting code cannot drift.
 fn panel_height(k: f32) -> f32 {
     let sep_h = 2.0 * SPACE_XS * k + 1.0;
-    2.0 * MENU_ROW_H * k + 7.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
+    2.0 * MENU_ROW_H * k + 10.0 * SETTINGS_ROW_H * k + 32.0 * k + 2.0 * sep_h
         + 2.0 * SPACE_S * k
 }
 
@@ -962,6 +976,69 @@ fn settings_row_rect(group_rect: Rect, i: usize, row_h: f32) -> Rect {
         Pos2::new(group_rect.left(), group_rect.top() + i as f32 * row_h),
         Pos2::new(group_rect.right(), group_rect.top() + (i as f32 + 1.0) * row_h),
     )
+}
+
+/// One grouped settings row with a muted label and an on/off switch: draws
+/// the row, consumes a click on the switch zone and returns the new state
+/// together with whether it was clicked. Mirrors the taskbar row layout.
+fn switch_row(
+    ui: &mut egui::Ui,
+    group_rect: Rect,
+    i: usize,
+    row_h: f32,
+    label: &str,
+    salt: &str,
+    on: bool,
+    p: &Palette,
+    k: f32,
+) -> (bool, bool) {
+    let row = settings_row_rect(group_rect, i, row_h);
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(salt)
+            .max_rect(row)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row_ui.spacing_mut().item_spacing = Vec2::new(SPACE_S * k, 0.0);
+    row_ui.add_space(SPACE_M * k);
+    let label_w = SETTINGS_LABEL_W * k;
+    let control_h = 30.0 * k;
+    let (label_rect, _) =
+        row_ui.allocate_exact_size(Vec2::new(label_w, control_h), egui::Sense::hover());
+    row_ui.painter().text(
+        label_rect.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        TextStyle::Body.resolve(row_ui.style()),
+        p.muted,
+    );
+    let sw_w = 40.0 * k;
+    let sw_h = 20.0 * k;
+    let (zone_rect, zone_resp) =
+        row_ui.allocate_exact_size(Vec2::new(sw_w, control_h), egui::Sense::click());
+    let cy = zone_rect.center().y;
+    let track = Rect::from_min_max(
+        Pos2::new(zone_rect.left(), cy - sw_h / 2.0),
+        Pos2::new(zone_rect.left() + sw_w, cy + sw_h / 2.0),
+    );
+    let (mut track_c, knob_c) = if on {
+        (p.accent, p.on_accent)
+    } else {
+        (p.track, p.muted)
+    };
+    if zone_resp.hovered() {
+        track_c = if on { p.accent_hover } else { p.surface_hi };
+    }
+    row_ui.painter().rect_filled(track, egui::Rounding::same(sw_h / 2.0), track_c);
+    let knob_r = sw_h / 2.0 - 2.0 * k;
+    let knob_x = if on {
+        track.right() - sw_h / 2.0
+    } else {
+        track.left() + sw_h / 2.0
+    };
+    row_ui.painter().circle_filled(Pos2::new(knob_x, cy), knob_r, knob_c);
+    let clicked = zone_resp.clicked();
+    (if clicked { !on } else { on }, clicked)
 }
 
 /// Unified panel width: one surface, no submenu column.
@@ -1494,12 +1571,13 @@ fn setup_fonts(ctx: &egui::Context, weight: Weight) {
 mod taskbar_strip {
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{Arc, Mutex};
-    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
-        FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, GetTextMetricsW,
-        InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, Polygon, PS_NULL, PS_SOLID, ReleaseDC,
-        RoundRect, SetPixelV,
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+        BITMAPINFO, BITMAPINFOHEADER,
+        CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC, GetDIBits,
+        GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, PAINTSTRUCT, PS_NULL, ReleaseDC,
+        DeleteDC, RoundRect, SetDIBits, SetPixelV,
         SelectObject, SetBkMode, SetTextColor, TextOutW,
     };
     use windows_sys::Win32::Graphics::Gdi::TEXTMETRICW;
@@ -1546,8 +1624,9 @@ mod taskbar_strip {
     const GAP_L: f32 = 5.;
     const INSIDE_L: f32 = 9.;
     const DOT_L: f32 = 7.;
-    /// Side of the status pill's icon box (a touch wider than the dot).
-    const ICON_L: f32 = 10.;
+    /// Side of the status pill's icon box (the face glyph reads best a
+    /// touch wider than the dot).
+    const ICON_L: f32 = 12.;
     /// Icon kinds for draw_icon.
     const ICON_BARS: u8 = 0;
     const ICON_DASH: u8 = 1;
@@ -1560,6 +1639,9 @@ mod taskbar_strip {
     const UNIT_L: f32 = 12.;
 
     pub(crate) static ENABLED: AtomicBool = AtomicBool::new(true);
+    pub(crate) static SHOW_STATUS: AtomicBool = AtomicBool::new(true);
+    pub(crate) static SHOW_PP: AtomicBool = AtomicBool::new(true);
+    pub(crate) static SHOW_TG: AtomicBool = AtomicBool::new(true);
     static SHOWN: AtomicBool = AtomicBool::new(false);
     static STATE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
     static SUMMARY: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
@@ -1586,8 +1668,15 @@ mod taskbar_strip {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn spawn(enabled: bool, summary: Arc<Mutex<crate::Summary>>) {
+    pub fn spawn(
+        enabled: bool,
+        vis: [bool; 3],
+        summary: Arc<Mutex<crate::Summary>>,
+    ) {
         ENABLED.store(enabled, Ordering::Relaxed);
+        SHOW_STATUS.store(vis[0], Ordering::Relaxed);
+        SHOW_PP.store(vis[1], Ordering::Relaxed);
+        SHOW_TG.store(vis[2], Ordering::Relaxed);
         std::thread::spawn(move || unsafe { run(summary) });
     }
 
@@ -1757,6 +1846,21 @@ mod taskbar_strip {
         }
 
         #[test]
+        fn segs_respect_per_pill_visibility() {
+            let st = Stats::new();
+            assert_eq!(unsafe { segs(&st) }.len(), 3);
+            SHOW_TG.store(false, Ordering::Relaxed);
+            assert_eq!(unsafe { segs(&st) }.len(), 2);
+            SHOW_STATUS.store(false, Ordering::Relaxed);
+            SHOW_PP.store(false, Ordering::Relaxed);
+            assert!(unsafe { segs(&st) }.is_empty());
+            SHOW_STATUS.store(true, Ordering::Relaxed);
+            SHOW_PP.store(true, Ordering::Relaxed);
+            SHOW_TG.store(true, Ordering::Relaxed);
+            assert_eq!(unsafe { segs(&st) }.len(), 3);
+        }
+
+        #[test]
         fn sample_maps_summary_to_strip_tokens() {
             use std::sync::Mutex;
             let summary = Mutex::new(crate::Summary {
@@ -1819,29 +1923,35 @@ mod taskbar_strip {
                     bottom: 60,
                 };
                 FillRect(mem, &cr, black);
-                let inked = |x: i32, y: i32| GetPixel(mem, x, y) != 0;
+                let lit = |x: i32, y: i32| GetPixel(mem, x, y) != 0;
+                // Feature grey core (cov_f == 1) is exactly 0x262626.
+                let dark = |x: i32, y: i32| GetPixel(mem, x, y) as u32 == 0x00262626;
                 // Clear between glyphs so probes never read the previous one.
                 let clear = || FillRect(mem, &cr, black);
-                // box x=10, cy=30, s=30 -> bars bw=7 g=4.
+                // Face box x=10, cy=30, s=30: disc rad 13.8, eyes at
+                // (25+-5.1, 25.2), mouth y 35.4, smile/frown radius 9.
                 draw_icon(mem, 0x00FFFFFF, ICON_BARS, 10, 30.0, 30.0);
-                assert!(inked(24, 30), "bars middle bar");
-                assert!(!inked(13, 15), "bars short bar top empty");
+                assert!(lit(25, 20), "face disc");
+                assert!(!lit(11, 11), "disc corner outside");
+                assert!(dark(31, 32), "smile arc");
+                assert!(!dark(25, 38), "no o mouth when smiling");
+                assert!(!dark(17, 25), "open eye not closed line");
+                assert!(!dark(29, 37), "no frown when smiling");
                 clear();
                 draw_icon(mem, 0x00FFFFFF, ICON_DASH, 10, 30.0, 30.0);
-                assert!(inked(25, 30), "dash centre");
-                assert!(!inked(25, 20), "dash above empty");
-                clear();
-                draw_icon(mem, 0x00FFFFFF, ICON_X, 10, 30.0, 30.0);
-                assert!(inked(10, 15), "x corner");
-                assert!(!inked(25, 20), "x between diagonals empty");
+                assert!(dark(25, 35), "neutral mouth");
+                assert!(!dark(31, 32), "smile arc absent when neutral");
                 clear();
                 draw_icon(mem, 0x00FFFFFF, ICON_RING, 10, 30.0, 30.0);
-                assert!(inked(25, 15), "ring top edge");
-                assert!(!inked(25, 30), "ring hollow centre");
+                assert!(dark(17, 25), "closed eye line");
+                assert!(dark(25, 35), "neutral mouth when loading");
                 clear();
                 draw_icon(mem, 0x00FFFFFF, ICON_ARROW, 10, 30.0, 30.0);
-                assert!(inked(25, 38), "arrow inside triangle");
-                assert!(!inked(12, 38), "arrow outside triangle");
+                assert!(dark(25, 38), "o mouth bottom");
+                clear();
+                draw_icon(mem, 0x00FFFFFF, ICON_X, 10, 30.0, 30.0);
+                assert!(dark(29, 37), "frown arc");
+                assert!(lit(25, 20), "disc under frown face");
                 DeleteObject(black as *mut _);
                 DeleteObject(bmp as *mut _);
                 DeleteDC(mem);
@@ -1857,13 +1967,16 @@ mod taskbar_strip {
     }
 
     unsafe fn segs(stats: &Stats) -> Vec<Seg> {
-        vec![
-            Seg {
+        let mut v: Vec<Seg> = Vec::new();
+        if SHOW_STATUS.load(Ordering::Relaxed) {
+            v.push(Seg {
                 dot: None,
                 icon: Some((stats.status_color, stats.icon)),
                 pieces: vec![],
-            },
-            Seg {
+            });
+        }
+        if SHOW_PP.load(Ordering::Relaxed) {
+            v.push(Seg {
                 dot: Some(CYAN),
                 icon: None,
                 pieces: vec![
@@ -1871,8 +1984,10 @@ mod taskbar_strip {
                     (CYAN, stats.pp.clone(), Kind::Value),
                     (UNIT_CYAN, "tok/s".to_string(), Kind::Unit),
                 ],
-            },
-            Seg {
+            });
+        }
+        if SHOW_TG.load(Ordering::Relaxed) {
+            v.push(Seg {
                 dot: Some(PINK),
                 icon: None,
                 pieces: vec![
@@ -1880,8 +1995,9 @@ mod taskbar_strip {
                     (PINK, stats.tg.clone(), Kind::Value),
                     (UNIT_PINK, "tok/s".to_string(), Kind::Unit),
                 ],
-            },
-        ]
+            });
+        }
+        v
     }
 
     unsafe fn sample(stats: &mut Stats, summary: &Mutex<crate::Summary>) {
@@ -1915,6 +2031,567 @@ mod taskbar_strip {
         CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr())
     }
 
+    /// DirectWrite text pipeline ported from Argus (src-gpui
+    /// `taskbar_draw.rs` + `taskbar_draw/masks.rs`, plus the gpui gamma
+    /// ratios): the same family chain, the same variable-font weight axis
+    /// and the same grayscale coverage corrected for the display's gamma.
+    /// GDI `CreateFontW` rasterises "Segoe UI Variable Text" with its
+    /// static face and ignores the weight axis (measured pixel-identical
+    /// to "Segoe UI" at weights 400/500), which left value text lighter
+    /// than the interface's; this lays glyph runs out exactly as Argus
+    /// does and hands the coverage back for blending.
+    mod dwrite {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use windows::Win32::Graphics::DirectWrite::*;
+        use windows::core::{BOOL, HSTRING, IUnknown, Interface, Ref, implement};
+
+        pub const NAME_WEIGHT: f32 = 400.;
+        pub const VALUE_WEIGHT: f32 = 500.;
+
+        /// The faces tried in turn, as the interface's (theme `fonts.sans`);
+        /// Chinese and other scripts fall back by the interface language.
+        const FAMILIES: [&str; 2] = ["Segoe UI Variable Text", "Segoe UI"];
+
+        /// Sets text with DirectWrite: the factory, the face, the text
+        /// formats of each size and weight and the display's rendering
+        /// params stay for the next run.
+        pub struct Painter {
+            factory: IDWriteFactory3,
+            renderer: IDWriteTextRenderer,
+            collection: IDWriteFontCollection1,
+            family: HSTRING,
+            formats: RefCell<HashMap<(u32, bool), IDWriteTextFormat>>,
+            typography: IDWriteTypography,
+            /// The display's alpha correction, as the interface applies it.
+            pub gamma: [f32; 4],
+            pub contrast: f32,
+        }
+
+        /// One layout's glyph coverage, bounds kept per glyph run.
+        #[derive(Default)]
+        pub struct Mask {
+            pub bounds: Vec<(i32, i32, i32, i32)>,
+            pub ink: Vec<u8>,
+        }
+
+        impl Mask {
+            fn record(&mut self, rect: (i32, i32, i32, i32), samples: &[u8]) {
+                self.bounds.push(rect);
+                self.ink.extend_from_slice(samples);
+            }
+        }
+
+        impl Painter {
+            pub fn new() -> Option<Self> {
+                unsafe {
+                    let factory: IDWriteFactory3 =
+                        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+                    let params: IDWriteRenderingParams1 =
+                        factory.CreateRenderingParams().ok()?.cast().ok()?;
+                    let mut collection: Option<IDWriteFontCollection1> = None;
+                    factory
+                        .GetSystemFontCollection(false, &mut collection, false)
+                        .ok()?;
+                    let collection = collection?;
+                    let (family, _) = FAMILIES.iter().find_map(|name| {
+                        let (mut index, mut exists) = (0, BOOL(0));
+                        collection
+                            .FindFamilyName(&HSTRING::from(*name), &mut index, &mut exists)
+                            .ok()?;
+                        exists.as_bool().then(|| (HSTRING::from(*name), index))
+                    })?;
+                    let typography = factory.CreateTypography().ok()?;
+                    typography
+                        .AddFontFeature(DWRITE_FONT_FEATURE {
+                            nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                            parameter: 1,
+                        })
+                        .ok()?;
+                    Some(Self {
+                        gamma: get_gamma_correction_ratios(params.GetGamma()),
+                        contrast: params.GetGrayscaleEnhancedContrast(),
+                        factory,
+                        renderer: Renderer.into(),
+                        collection,
+                        family,
+                        formats: RefCell::new(HashMap::new()),
+                        typography,
+                    })
+                }
+            }
+
+            /// The format for text `size` pixels high, in a value's weight
+            /// or a name's: a variable face is set at exactly this weight,
+            /// as the interface sets it, not at its nearest named instance.
+            fn format(&self, size: f32, value: bool) -> Option<IDWriteTextFormat> {
+                let size = size.max(1.);
+                if let Some(format) = self.formats.borrow().get(&(size.to_bits(), value)) {
+                    return Some(format.clone());
+                }
+                let weight = if value { VALUE_WEIGHT } else { NAME_WEIGHT };
+                let format = unsafe {
+                    let format = self
+                        .factory
+                        .CreateTextFormat(
+                            &self.family,
+                            &self.collection,
+                            DWRITE_FONT_WEIGHT(weight as i32),
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            size,
+                            &HSTRING::from("en-US"),
+                        )
+                        .ok()?;
+                    let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    if let Ok(format) = format.cast::<IDWriteTextFormat3>() {
+                        let _ = format.SetFontAxisValues(&[DWRITE_FONT_AXIS_VALUE {
+                            axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                            value: weight,
+                        }]);
+                    }
+                    format
+                };
+                self.formats
+                    .borrow_mut()
+                    .insert((size.to_bits(), value), format.clone());
+                Some(format)
+            }
+
+            /// `text` laid out on one line.
+            fn layout(&self, text: &str, size: f32, value: bool) -> Option<IDWriteTextLayout> {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let format = self.format(size, value)?;
+                unsafe {
+                    let layout = self
+                        .factory
+                        .CreateTextLayout(&wide, &format, f32::INFINITY, f32::INFINITY)
+                        .ok()?;
+                    let _ = layout.SetTypography(
+                        &self.typography,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: wide.len() as u32,
+                        },
+                    );
+                    Some(layout)
+                }
+            }
+
+            /// The run advance in pixels, as the interface measures it.
+            pub fn width(&self, text: &str, size: f32, value: bool) -> i32 {
+                if text.is_empty() {
+                    return 0;
+                }
+                let layout = match self.layout(text, size, value) {
+                    Some(layout) => layout,
+                    None => return 0,
+                };
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                unsafe { layout.GetMetrics(&mut metrics) }
+                    .ok()
+                    .map(|_| metrics.widthIncludingTrailingWhitespace.ceil() as i32)
+                    .unwrap_or(0)
+            }
+
+            /// `text`'s grayscale coverage at baseline `baseline`, running
+            /// from column `x`; None when DirectWrite fails.
+            pub fn mask(
+                &self,
+                text: &str,
+                size: f32,
+                value: bool,
+                x: f32,
+                baseline: f32,
+            ) -> Option<Mask> {
+                let layout = self.layout(text, size, value)?;
+                let mut mask = Mask::default();
+                let mut samples = Vec::new();
+                unsafe {
+                    let mut target = Target {
+                        painter: self,
+                        mask: &mut mask,
+                        samples: &mut samples,
+                        baseline,
+                    };
+                    layout
+                        .Draw(
+                            Some((&raw mut target).cast::<std::ffi::c_void>().cast_const()),
+                            &self.renderer,
+                            x,
+                            baseline,
+                        )
+                        .ok()?;
+                }
+                (!mask.bounds.is_empty()).then_some(mask)
+            }
+        }
+
+        /// Where one run's glyphs go while DirectWrite hands them over:
+        /// grayscale coverage, corrected when painted.
+        struct Target<'a> {
+            painter: &'a Painter,
+            mask: &'a mut Mask,
+            samples: &'a mut Vec<u8>,
+            /// The row's baseline, pixels from the image's top.
+            baseline: f32,
+        }
+
+        impl Target<'_> {
+            fn glyphs(&mut self, run: &DWRITE_GLYPH_RUN, x: f32) -> windows::core::Result<()> {
+                let Some(face) = run.fontFace.as_ref() else {
+                    return Ok(());
+                };
+                let face: IDWriteFontFace3 = face.cast()?;
+                let (mut mode, mut grid) = (
+                    DWRITE_RENDERING_MODE1::default(),
+                    DWRITE_GRID_FIT_MODE::default(),
+                );
+                unsafe {
+                    face.GetRecommendedRenderingMode(
+                        run.fontEmSize,
+                        96.,
+                        96.,
+                        None,
+                        false,
+                        DWRITE_OUTLINE_THRESHOLD_ANTIALIASED,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                        None,
+                        &mut mode,
+                        &mut grid,
+                    )?;
+                }
+                // Glyph run analysis does not take outlines, which large
+                // sizes get.
+                if mode == DWRITE_RENDERING_MODE1_OUTLINE {
+                    mode = DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC;
+                }
+                let analysis = unsafe {
+                    self.painter.factory.CreateGlyphRunAnalysis(
+                        run,
+                        None,
+                        mode,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                        grid,
+                        DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                        x,
+                        self.baseline,
+                    )?
+                };
+                let bounds =
+                    unsafe { analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)? };
+                let (columns, rows) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+                if columns <= 0 || rows <= 0 {
+                    return Ok(());
+                }
+                self.samples.clear();
+                self.samples.resize((columns * rows) as usize, 0);
+                unsafe {
+                    analysis.CreateAlphaTexture(
+                        DWRITE_TEXTURE_ALIASED_1x1,
+                        &bounds,
+                        self.samples,
+                    )?
+                };
+                self.mask.record(
+                    (bounds.left, bounds.top, bounds.right, bounds.bottom),
+                    self.samples,
+                );
+                Ok(())
+            }
+        }
+
+        /// Hands DirectWrite's glyph runs to the `Target` they are drawn for.
+        #[implement(IDWriteTextRenderer)]
+        struct Renderer;
+
+        #[allow(non_snake_case)]
+        impl IDWritePixelSnapping_Impl for Renderer_Impl {
+            fn IsPixelSnappingDisabled(
+                &self,
+                _context: *const std::ffi::c_void,
+            ) -> windows::core::Result<BOOL> {
+                Ok(BOOL(0))
+            }
+
+            fn GetCurrentTransform(
+                &self,
+                _context: *const std::ffi::c_void,
+                transform: *mut DWRITE_MATRIX,
+            ) -> windows::core::Result<()> {
+                unsafe {
+                    *transform = DWRITE_MATRIX {
+                        m11: 1.,
+                        m12: 0.,
+                        m21: 0.,
+                        m22: 1.,
+                        dx: 0.,
+                        dy: 0.,
+                    };
+                }
+                Ok(())
+            }
+
+            fn GetPixelsPerDip(&self, _context: *const std::ffi::c_void) -> windows::core::Result<f32> {
+                Ok(1.)
+            }
+        }
+
+        #[allow(non_snake_case)]
+        impl IDWriteTextRenderer_Impl for Renderer_Impl {
+            fn DrawGlyphRun(
+                &self,
+                context: *const std::ffi::c_void,
+                x: f32,
+                _y: f32,
+                _measuring: DWRITE_MEASURING_MODE,
+                run: *const DWRITE_GLYPH_RUN,
+                _description: *const DWRITE_GLYPH_RUN_DESCRIPTION,
+                _effect: Ref<IUnknown>,
+            ) -> windows::core::Result<()> {
+                if context.is_null() || run.is_null() {
+                    return Ok(());
+                }
+                let target = unsafe { &mut *(context.cast::<Target>().cast_mut()) };
+                target.glyphs(unsafe { &*run }, x)
+            }
+
+            fn DrawUnderline(
+                &self,
+                _context: *const std::ffi::c_void,
+                _x: f32,
+                _y: f32,
+                _underline: *const DWRITE_UNDERLINE,
+                _effect: Ref<IUnknown>,
+            ) -> windows::core::Result<()> {
+                Ok(())
+            }
+
+            fn DrawStrikethrough(
+                &self,
+                _context: *const std::ffi::c_void,
+                _x: f32,
+                _y: f32,
+                _strikethrough: *const DWRITE_STRIKETHROUGH,
+                _effect: Ref<IUnknown>,
+            ) -> windows::core::Result<()> {
+                Ok(())
+            }
+
+            fn DrawInlineObject(
+                &self,
+                _context: *const std::ffi::c_void,
+                _x: f32,
+                _y: f32,
+                _object: Ref<IDWriteInlineObject>,
+                _sideways: BOOL,
+                _right_to_left: BOOL,
+                _effect: Ref<IUnknown>,
+            ) -> windows::core::Result<()> {
+                Ok(())
+            }
+        }
+
+        // The interface's alpha correction (gpui_platform_windows
+        // `direct_write.rs`): grayscale coverage looks right only once
+        // corrected for the display's gamma and, for dark text, its
+        // contrast. Adapted from Microsoft terminal's dwrite.cpp (MIT).
+        pub fn color_brightness([red, green, blue]: [f32; 3]) -> f32 {
+            red * 0.30 + green * 0.59 + blue * 0.11
+        }
+
+        pub fn light_on_dark_contrast(enhanced_contrast: f32, brightness: f32) -> f32 {
+            enhanced_contrast * (4.0 * (0.75 - brightness)).clamp(0.0, 1.0)
+        }
+
+        pub fn enhance_contrast(alpha: f32, contrast: f32) -> f32 {
+            alpha * (contrast + 1.0) / (alpha * contrast + 1.0)
+        }
+
+        pub fn apply_alpha_correction(alpha: f32, brightness: f32, gamma_ratios: [f32; 4]) -> f32 {
+            let brightness_adjustment = gamma_ratios[0] * brightness + gamma_ratios[1];
+            let correction =
+                brightness_adjustment * alpha + (gamma_ratios[2] * brightness + gamma_ratios[3]);
+            alpha + alpha * (1.0 - alpha) * correction
+        }
+
+        /// Gamma correction ratios, as gpui computes them for the display.
+        fn get_gamma_correction_ratios(gamma: f32) -> [f32; 4] {
+            const GAMMA_INCORRECT_TARGET_RATIOS: [[f32; 4]; 13] = [
+                [0.0000 / 4.0, 0.0000 / 4.0, 0.0000 / 4.0, 0.0000 / 4.0],
+                [0.0166 / 4.0, -0.0807 / 4.0, 0.2227 / 4.0, -0.0751 / 4.0],
+                [0.0350 / 4.0, -0.1760 / 4.0, 0.4325 / 4.0, -0.1370 / 4.0],
+                [0.0543 / 4.0, -0.2821 / 4.0, 0.6302 / 4.0, -0.1876 / 4.0],
+                [0.0739 / 4.0, -0.3963 / 4.0, 0.8167 / 4.0, -0.2287 / 4.0],
+                [0.0933 / 4.0, -0.5161 / 4.0, 0.9926 / 4.0, -0.2616 / 4.0],
+                [0.1121 / 4.0, -0.6395 / 4.0, 1.1588 / 4.0, -0.2877 / 4.0],
+                [0.1300 / 4.0, -0.7649 / 4.0, 1.3159 / 4.0, -0.3080 / 4.0],
+                [0.1469 / 4.0, -0.8911 / 4.0, 1.4644 / 4.0, -0.3234 / 4.0],
+                [0.1627 / 4.0, -1.0170 / 4.0, 1.6051 / 4.0, -0.3347 / 4.0],
+                [0.1773 / 4.0, -1.1420 / 4.0, 1.7385 / 4.0, -0.3426 / 4.0],
+                [0.1908 / 4.0, -1.2652 / 4.0, 1.8650 / 4.0, -0.3476 / 4.0],
+                [0.2031 / 4.0, -1.3864 / 4.0, 1.9851 / 4.0, -0.3501 / 4.0],
+            ];
+            const NORM13: f32 = ((0x10000 as f64) / (255.0 * 255.0) * 4.0) as f32;
+            const NORM24: f32 = ((0x100 as f64) / (255.0) * 4.0) as f32;
+            let index = ((gamma * 10.0).round() as usize).clamp(10, 22) - 10;
+            let ratios = GAMMA_INCORRECT_TARGET_RATIOS[index];
+            [
+                ratios[0] * NORM13,
+                ratios[1] * NORM24,
+                ratios[2] * NORM13,
+                ratios[3] * NORM24,
+            ]
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn formats_carry_the_interface_weight_axis() {
+                let Some(p) = Painter::new() else { return };
+                let weight = |v: bool| unsafe { p.format(16.0, v).unwrap().GetFontWeight().0 };
+                assert_eq!((weight(false), weight(true)), (400, 500));
+            }
+
+            #[test]
+            fn value_coverage_is_denser_than_name() {
+                // GDI ignored the weight axis (400/500 pixel-identical on
+                // this box); the ported pipeline must not.
+                let Some(p) = Painter::new() else { return };
+                let ink = |v: bool| {
+                    p.mask("888", 16.0, v, 0.0, 14.0)
+                        .map(|m| m.ink.iter().map(|&c| c as u64).sum::<u64>())
+                        .unwrap_or(0)
+                };
+                assert!(ink(false) > 0);
+                assert!(ink(true) > ink(false), "{} vs {}", ink(true), ink(false));
+            }
+
+            #[test]
+            fn width_is_positive_for_a_reading() {
+                let Some(p) = Painter::new() else { return };
+                assert!(p.width("298 tok/s", 14.0, true) > 0);
+            }
+        }
+    }
+
+    thread_local! {
+        static PAINTER: std::cell::RefCell<Option<dwrite::Painter>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The strip's DirectWrite painter, made on first use; None when
+    /// DirectWrite is unavailable, and the GDI path stays.
+    fn painter() -> Option<&'static dwrite::Painter> {
+        PAINTER.with(|p| {
+            {
+                let mut b = p.borrow_mut();
+                if b.is_none() {
+                    *b = dwrite::Painter::new();
+                }
+            }
+            // The thread-local outlives every use on its thread; widening
+            // the borrow to 'static keeps the painter alive for the strip.
+            let raw = p.borrow().as_ref().map(|p| p as *const dwrite::Painter);
+            unsafe { raw.map(|p| &*p) }
+        })
+    }
+
+    /// Blends one DirectWrite coverage mask over the window region it
+    /// covers: the painted pixels are read back, the corrected coverage
+    /// (Argus' gamma/contrast maths) alpha-composited over them and the
+    /// region written back.
+    unsafe fn blend_mask(
+        hdc: *mut std::ffi::c_void,
+        mask: &dwrite::Mask,
+        color: COLORREF,
+        gamma: [f32; 4],
+        contrast: f32,
+    ) {
+        let ch = |c: COLORREF, sh: u32| ((c >> sh) & 0xFF) as f32 / 255.0;
+        let (cb, cg, cr) = (ch(color, 0), ch(color, 8), ch(color, 16));
+        let brightness = dwrite::color_brightness([cr, cg, cb]);
+        let contrast = dwrite::light_on_dark_contrast(contrast, brightness);
+        let mut offset = 0;
+        for &(l, t, r, b) in &mask.bounds {
+            let cols = r - l;
+            let rows = b - t;
+            if cols <= 0 || rows <= 0 {
+                continue;
+            }
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, cols, rows);
+            let old_bmp = SelectObject(mem, bmp);
+            BitBlt(mem, 0, 0, cols, rows, hdc, l, t, 0x00CC0020);
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: cols,
+                    biHeight: -rows,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: 0,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: unsafe { std::mem::zeroed() },
+            };
+            let mut pix = vec![0u32; (cols * rows) as usize];
+            GetDIBits(
+                hdc,
+                bmp,
+                0,
+                rows as u32,
+                pix.as_mut_ptr() as *mut std::ffi::c_void,
+                &mut bi,
+                0,
+            );
+            for y in 0..rows {
+                for x in 0..cols {
+                    let i = (y * cols + x) as usize;
+                    let cov = mask.ink.get(offset + i).copied().unwrap_or(0);
+                    if cov == 0 {
+                        continue;
+                    }
+                    let a = dwrite::apply_alpha_correction(
+                        dwrite::enhance_contrast(f32::from(cov) / 255.0, contrast),
+                        brightness,
+                        gamma,
+                    )
+                    .clamp(0.0, 1.0);
+                    let px = pix[i];
+                    let mix = |d: f32, p: f32| (d * 255.0 * a + p * (1.0 - a)).round() as u32;
+                    let eb = (px & 0xFF) as f32;
+                    let eg = ((px >> 8) & 0xFF) as f32;
+                    let er = ((px >> 16) & 0xFF) as f32;
+                    pix[i] = (px & 0xFF000000)
+                        | mix(cb, eb)
+                        | (mix(cg, eg) << 8)
+                        | (mix(cr, er) << 16);
+                }
+            }
+            offset += (cols * rows) as usize;
+            SetDIBits(
+                hdc,
+                bmp,
+                0,
+                rows as u32,
+                pix.as_ptr() as *const std::ffi::c_void,
+                &mut bi,
+                0,
+            );
+            BitBlt(hdc, l, t, cols, rows, mem, 0, 0, 0x00CC0020);
+            SelectObject(mem, old_bmp);
+            DeleteObject(bmp as *mut _);
+            DeleteDC(mem);
+        }
+    }
+
     unsafe fn seg_width(hdc: *mut std::ffi::c_void, seg: &Seg, scale: f32) -> i32 {
         let mut pw = px(scale, INSIDE_L) * 2;
         if seg.dot.is_some() {
@@ -1925,13 +2602,18 @@ mod taskbar_strip {
         }
         let mut size = std::mem::zeroed::<SIZE>();
         for (i, (_, text, kind)) in seg.pieces.iter().enumerate() {
-            let font = make_font(kind_size(*kind, scale), kind_weight(*kind));
-            let old_font = SelectObject(hdc, font);
-            let tw = w(text);
-            GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
-            SelectObject(hdc, old_font);
-            DeleteObject(font);
-            pw += size.cx;
+            let value = *kind == Kind::Value;
+            pw += if let Some(p) = painter() {
+                p.width(text, kind_size(*kind, scale) as f32, value)
+            } else {
+                let font = make_font(kind_size(*kind, scale), kind_weight(*kind));
+                let old_font = SelectObject(hdc, font);
+                let tw = w(text);
+                GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut size);
+                SelectObject(hdc, old_font);
+                DeleteObject(font);
+                size.cx
+            };
             if i + 1 < seg.pieces.len() {
                 pw += px(scale, GAP_L);
             }
@@ -2020,18 +2702,29 @@ mod taskbar_strip {
             }
             for (i, (color, text, kind)) in seg.pieces.iter().enumerate() {
                 let size = kind_size(*kind, scale);
-                let font = make_font(size, kind_weight(*kind));
-                let old_font = SelectObject(hdc, font);
-                let mut tm = std::mem::zeroed::<TEXTMETRICW>();
-                GetTextMetricsW(hdc, &mut tm);
-                SetTextColor(hdc, *color);
-                let tw = w(text);
-                TextOutW(hdc, cx, baseline - tm.tmAscent, tw.as_ptr(), tw.len() as i32 - 1);
-                let mut sz = std::mem::zeroed::<SIZE>();
-                GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut sz);
-                SelectObject(hdc, old_font);
-                DeleteObject(font);
-                cx += sz.cx;
+                if let Some(p) = painter() {
+                    // DirectWrite runs: the interface's face, weight axis
+                    // and gamma-corrected coverage (see mod dwrite).
+                    let value = *kind == Kind::Value;
+                    let adv = p.width(text, size as f32, value);
+                    if let Some(mask) = p.mask(text, size as f32, value, cx as f32, baseline as f32) {
+                        blend_mask(hdc, &mask, *color, p.gamma, p.contrast);
+                    }
+                    cx += adv;
+                } else {
+                    let font = make_font(size, kind_weight(*kind));
+                    let old_font = SelectObject(hdc, font);
+                    let mut tm = std::mem::zeroed::<TEXTMETRICW>();
+                    GetTextMetricsW(hdc, &mut tm);
+                    SetTextColor(hdc, *color);
+                    let tw = w(text);
+                    TextOutW(hdc, cx, baseline - tm.tmAscent, tw.as_ptr(), tw.len() as i32 - 1);
+                    let mut sz = std::mem::zeroed::<SIZE>();
+                    GetTextExtentPoint32W(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut sz);
+                    SelectObject(hdc, old_font);
+                    DeleteObject(font);
+                    cx += sz.cx;
+                }
                 if i + 1 < seg.pieces.len() {
                     cx += gap;
                 }
@@ -2044,101 +2737,125 @@ mod taskbar_strip {
     /// (x, cy) inside an s x s box: bars = generating, dash = idle, cross =
     /// offline, ring = loading, arrow = reading. Shapes only; like the old
     /// dot the colour carries the state.
+    /// Vector status glyph for the status pill, rasterised with per-pixel
+    /// coverage (the same anti-aliasing the dot uses) so small sizes stay
+    /// smooth: bars = generating, dash = idle, cross = offline, ring =
+    /// loading, arrow = reading. Shapes are signed distance fields; the
+    /// coverage blends the state colour over the pill background. Like the
+    /// old dot, the colour carries the state.
+    /// Face status glyph: a yellow disc with per-state features, rasterised
+    /// with per-pixel coverage (the same anti-aliasing the dot uses). Eyes
+    /// and mouth in dark grey over emoji yellow; the state reads off the
+    /// face: smile = generating, neutral mouth = idle, closed eyes =
+    /// loading, o mouth = reading, frown = offline. GDI's Segoe UI Emoji is
+    /// monochrome, so the face is hand-drawn as SDFs instead of a font.
     unsafe fn draw_icon(
         hdc: *mut std::ffi::c_void,
-        color: COLORREF,
+        _color: COLORREF,
         kind: u8,
         x: i32,
         cy: f32,
         s: f32,
     ) {
-        let lw = ((s * 0.18).max(1.5)).round() as i32;
-        let brush = CreateSolidBrush(color);
-        let pen = CreatePen(PS_SOLID, lw, color);
-        let old_brush = SelectObject(hdc, brush as *mut _);
-        let old_pen = SelectObject(hdc, pen as *mut _);
-        let rect = |l: i32, t: i32, r: i32, b: i32| RECT {
-            left: l,
-            top: t,
-            right: r,
-            bottom: b,
+        // COLORREF is 0x00BBGGRR: yellow and dark feature grey.
+        // Component order matches the ch0/ch8/ch16 (R/G/B) slots below.
+        let face = (0xFF as f32, 0xCC as f32, 0x00 as f32);
+        let feat = (0x26 as f32, 0x26 as f32, 0x26 as f32);
+        let lw = (s * 0.09).max(1.0);
+        let bx = x as f32 + s / 2.0;
+        let rad = s * 0.46;
+        let ey = cy - s * 0.16;
+        let ex = s * 0.17;
+        let my = cy + s * 0.18;
+        let rm = s * 0.30;
+        // Segment SDF (distance to a capped line segment).
+        let seg = |px: f32, py: f32, ax: f32, ay: f32, bxx: f32, byy: f32| -> f32 {
+            let vx = bxx - ax;
+            let vy = byy - ay;
+            let t = (((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy).max(1e-6))
+                .clamp(0.0, 1.0);
+            (px - ax - vx * t).hypot(py - ay - vy * t)
         };
-        match kind {
-            ICON_BARS => {
-                let bw = (s * 0.22).round() as i32;
-                let g = (s * 0.14).round() as i32;
-                for (i, h) in [0.55f32, 1.0, 0.75].iter().enumerate() {
-                    let bh = (s * h).round() as i32;
-                    let bx = x + (i as i32) * (bw + g);
-                    FillRect(
-                        hdc,
-                        &rect(
-                            bx,
-                            (cy - bh as f32 / 2.0).round() as i32,
-                            bx + bw,
-                            (cy + bh as f32 / 2.0).round() as i32 + 1,
-                        ),
-                        brush,
-                    );
+        let ring = |px: f32, py: f32, cx: f32, cyy: f32, r: f32| -> f32 {
+            (px - cx).hypot(py - cyy) - r
+        };
+        // Feature signed distance (positive inside), min over the parts.
+        let feat_sd = |px: f32, py: f32| -> f32 {
+            let mut best = f32::NEG_INFINITY;
+            let closed = kind == ICON_RING;
+            for sx in [-1.0f32, 1.0] {
+                let sd = if closed {
+                    lw / 2.0
+                        - seg(
+                            px,
+                            py,
+                            bx + sx * ex - s * 0.10,
+                            ey,
+                            bx + sx * ex + s * 0.10,
+                            ey,
+                        )
+                } else {
+                    s * 0.075 - (px - (bx + sx * ex)).hypot(py - ey)
+                };
+                best = best.max(sd);
+            }
+            let m = match kind {
+                ICON_BARS => {
+                    // Smile: stroke intersected with the lower half-plane of
+                    // a circle centred above the mouth.
+                    (lw / 2.0 - ring(px, py, bx, my - rm, rm).abs()).min(py - (my - rm))
                 }
-            }
-            ICON_DASH => {
-                FillRect(
+                ICON_ARROW => lw * 0.4 - ring(px, py, bx, my, s * 0.10).abs(),
+                ICON_X => {
+                    // Frown: upper half of a circle centred below. Its radius
+                    // is smaller than the smile's so the arc ends stay on
+                    // the disc.
+                    let rf = s * 0.20;
+                    (lw / 2.0 - ring(px, py, bx, my + rf, rf).abs()).min((my + rf) - py)
+                }
+                _ => lw / 2.0 - seg(px, py, bx - s * 0.15, my, bx + s * 0.15, my),
+            };
+            best.max(m)
+        };
+        let x0 = (x as f32 - 1.0).floor() as i32;
+        let x1 = (x as f32 + s + 1.0).ceil() as i32;
+        let y0 = (cy - s / 2.0 - 1.0).floor() as i32;
+        let y1 = (cy + s / 2.0 + 1.0).ceil() as i32;
+        let ch = |c: COLORREF, sh: u32| ((c >> sh) & 0xFF) as f32;
+        let (pb, pg, pr) = (ch(PILL_BG, 0), ch(PILL_BG, 8), ch(PILL_BG, 16));
+        let mixf = |d: f32, p: f32, cov: f32| d * (1.0 - cov) + p * cov;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let dx = px as f32 + 0.5 - bx;
+                let dy = py as f32 + 0.5 - cy;
+                let cov_d = (rad - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+                if cov_d <= 0.0 {
+                    continue;
+                }
+                let cov_f = (feat_sd(px as f32 + 0.5, py as f32 + 0.5) + 0.5).clamp(0.0, 1.0);
+                // Feature grey first over the pill, then the disc yellow
+                // over the pill, feature last on top of both.
+                let (cb, cg, cr) = if cov_f > 0.0 {
+                    (
+                        mixf(mixf(pb, face.0, cov_d), feat.0, cov_f),
+                        mixf(mixf(pg, face.1, cov_d), feat.1, cov_f),
+                        mixf(mixf(pr, face.2, cov_d), feat.2, cov_f),
+                    )
+                } else {
+                    (
+                        mixf(pb, face.0, cov_d),
+                        mixf(pg, face.1, cov_d),
+                        mixf(pr, face.2, cov_d),
+                    )
+                };
+                SetPixelV(
                     hdc,
-                    &rect(
-                        x,
-                        (cy - lw as f32 / 2.0).round() as i32,
-                        x + s.round() as i32,
-                        (cy + lw as f32 / 2.0).round() as i32 + 1,
-                    ),
-                    brush,
+                    px,
+                    py,
+                    (cr.round() as u32) | ((cg.round() as u32) << 8) | ((cb.round() as u32) << 16),
                 );
-            }
-            ICON_X => {
-                let x1 = x + s.round() as i32;
-                let y0 = (cy - s / 2.0).round() as i32;
-                let y1 = (cy + s / 2.0).round() as i32;
-                MoveToEx(hdc, x, y0, std::ptr::null_mut());
-                LineTo(hdc, x1, y1);
-                MoveToEx(hdc, x1, y0, std::ptr::null_mut());
-                LineTo(hdc, x, y1);
-            }
-            ICON_RING => {
-                // Outline-only ellipse: null brush so the pen draws the ring.
-                let null_brush = GetStockObject(5); // NULL_BRUSH
-                let old_null = SelectObject(hdc, null_brush as *mut _);
-                Ellipse(
-                    hdc,
-                    x,
-                    (cy - s / 2.0).round() as i32,
-                    x + s.round() as i32,
-                    (cy + s / 2.0).round() as i32,
-                );
-                SelectObject(hdc, old_null);
-            }
-            _ => {
-                // ICON_ARROW: filled triangle pointing down (tokens in).
-                let pts = [
-                    POINT {
-                        x: x + (s / 2.0).round() as i32,
-                        y: (cy + s / 2.0).round() as i32,
-                    },
-                    POINT {
-                        x,
-                        y: (cy - s * 0.2).round() as i32,
-                    },
-                    POINT {
-                        x: x + s.round() as i32,
-                        y: (cy - s * 0.2).round() as i32,
-                    },
-                ];
-                Polygon(hdc, pts.as_ptr(), 3);
             }
         }
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(brush as *mut _);
-        DeleteObject(pen as *mut _);
     }
 
     unsafe fn reposition(hwnd: HWND, stats: &Stats) {
@@ -2173,10 +2890,20 @@ mod taskbar_strip {
             }
             return;
         }
+        // All three pills switched off: hide the strip instead of leaving an
+        // empty capsule-less window on the taskbar row.
+        let seg_list = segs(stats);
+        if seg_list.is_empty() {
+            if SHOWN.load(Ordering::Relaxed) {
+                ShowWindow(hwnd, SW_HIDE);
+                SHOWN.store(false, Ordering::Relaxed);
+            }
+            return;
+        }
         let strip_h = th;
         let hdc = GetDC(hwnd);
         let scale = scale();
-        let strip_w = measure(hdc, &segs(stats), scale);
+        let strip_w = measure(hdc, &seg_list, scale);
         ReleaseDC(hwnd, hdc);
         // Other taskbar widgets live as children of Shell_TrayWnd, so top-level
         // enumeration cannot see them. Walk the tray child chain every tick and
@@ -3171,7 +3898,7 @@ impl App {
         // --- Grouped settings rows: address / font / skin ---
         let group_rect = Rect::from_min_max(
             Pos2::new(origin.x + pad + SPACE_S * k, y),
-            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 7.0 * row_h),
+            Pos2::new(origin.x + w - pad - SPACE_S * k, y + 10.0 * row_h),
         );
         ui.painter().rect(
             group_rect,
@@ -3179,7 +3906,7 @@ impl App {
             p.surface,
             Stroke::new(1.0_f32, p.hairline),
         );
-        for i in 1..6 {
+        for i in 1..10 {
             sep(
                 ui,
                 group_rect.left() + SPACE_M * k,
@@ -3575,9 +4302,67 @@ impl App {
             };
             row_ui.painter().circle_filled(Pos2::new(knob_x, cy), knob_r, knob_c);
         }
-        // Row 7: main window visibility; off keeps tray + taskbar strip only.
+        // Rows 6-8: per-pill visibility on the taskbar strip.
         {
-            let row = settings_row_rect(group_rect, 6, row_h);
+            let (on, clicked) = switch_row(
+                ui,
+                group_rect,
+                6,
+                row_h,
+                "状态脸",
+                "panel_strip_status_row",
+                self.cfg.strip_status,
+                &p,
+                k,
+            );
+            if clicked {
+                self.cfg.strip_status = on;
+                log::info(&format!("strip status pill ={}", on));
+                taskbar_strip::SHOW_STATUS.store(on, std::sync::atomic::Ordering::Relaxed);
+                dirty = true;
+            }
+        }
+        {
+            let (on, clicked) = switch_row(
+                ui,
+                group_rect,
+                7,
+                row_h,
+                "PP 胶囊",
+                "panel_strip_pp_row",
+                self.cfg.strip_pp,
+                &p,
+                k,
+            );
+            if clicked {
+                self.cfg.strip_pp = on;
+                log::info(&format!("strip pp pill ={}", on));
+                taskbar_strip::SHOW_PP.store(on, std::sync::atomic::Ordering::Relaxed);
+                dirty = true;
+            }
+        }
+        {
+            let (on, clicked) = switch_row(
+                ui,
+                group_rect,
+                8,
+                row_h,
+                "TG 胶囊",
+                "panel_strip_tg_row",
+                self.cfg.strip_tg,
+                &p,
+                k,
+            );
+            if clicked {
+                self.cfg.strip_tg = on;
+                log::info(&format!("strip tg pill ={}", on));
+                taskbar_strip::SHOW_TG.store(on, std::sync::atomic::Ordering::Relaxed);
+                dirty = true;
+            }
+        }
+        // Row 9: main window visibility; off keeps tray + taskbar strip only.
+        {
+            let row = settings_row_rect(group_rect, 9, row_h);
             let mut row_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("panel_mainwin_row")
@@ -3638,7 +4423,7 @@ impl App {
             };
             row_ui.painter().circle_filled(Pos2::new(knob_x, cy), knob_r, knob_c);
         }
-        y += 7.0 * row_h;
+        y += 10.0 * row_h;
         sep(ui, origin.x + pad, origin.x + w - pad, y + SPACE_XS * k + 0.5);
         y += sep_h;
 
@@ -4424,7 +5209,11 @@ fn main() -> eframe::Result<()> {
     ));
     let summary = Arc::new(Mutex::new(Summary::default()));
     #[cfg(windows)]
-    taskbar_strip::spawn(cfg.taskbar_stats, summary.clone());
+    taskbar_strip::spawn(
+            cfg.taskbar_stats,
+            [cfg.strip_status, cfg.strip_pp, cfg.strip_tg],
+            summary.clone(),
+        );
     let server = Arc::new(Mutex::new(ServerCfg {
         host: cfg.host.clone(),
         port: cfg.port,
@@ -4626,12 +5415,16 @@ mod tests {
             skin: SkinMode::Light,
             weight: Weight::Bold,
             taskbar_stats: true,
+            strip_status: true,
+            strip_pp: false,
+            strip_tg: true,
             hud_hidden: false,
             autostart: true,
         };
         let s = serde_json::to_string(&c).unwrap();
         let back = parse_config(&s).unwrap();
         assert!(back.autostart);
+        assert!(back.strip_status && back.strip_tg && !back.strip_pp);
         assert_eq!(back.font_size, 18.3);
         assert!(!back.pinned && back.skin == SkinMode::Light);
     }
@@ -4652,6 +5445,18 @@ mod tests {
         let off = parse_config(&format!(r#"{},"taskbar_stats":false}}"#, base)).unwrap();
         assert!(!off.taskbar_stats);
         assert!(Config::default().taskbar_stats);
+    }
+
+    #[test]
+    fn config_strip_visibility_defaults_on() {
+        let base = r#"{"x":0.0,"y":0.0,"pinned":true,"host":"h","port":1,"font_size":14.0"#;
+        let d = Config::default();
+        assert!(d.strip_status && d.strip_pp && d.strip_tg);
+        let old = parse_config(&format!(r#"{} }}"#, base)).unwrap();
+        assert!(old.strip_status && old.strip_pp && old.strip_tg);
+        let off = parse_config(&format!(r#"{},"strip_tg":false}}"#, base)).unwrap();
+        assert!(!off.strip_tg);
+        assert!(off.strip_status && off.strip_pp);
     }
 
     #[test]
@@ -4747,10 +5552,10 @@ mod tests {
 
     #[test]
     fn panel_dimensions_follow_shared_metrics() {
-        // Two action rows + seven settings rows + footer + two separators
+        // Two action rows + ten settings rows + footer + two separators
         // + top/bottom padding, all from the shared scale table.
         let expected_h = 2.0 * MENU_ROW_H
-            + 7.0 * SETTINGS_ROW_H
+            + 10.0 * SETTINGS_ROW_H
             + 32.0
             + 2.0 * (2.0 * SPACE_XS + 1.0)
             + 2.0 * SPACE_S;
@@ -4936,9 +5741,9 @@ mod tests {
 
     #[test]
     fn settings_rows_stack_in_order() {
-        let group = Rect::from_min_max(Pos2::new(10.0, 100.0), Pos2::new(310.0, 408.0));
+        let group = Rect::from_min_max(Pos2::new(10.0, 100.0), Pos2::new(310.0, 540.0));
         let row_h = 44.0;
-        for i in 0..7 {
+        for i in 0..10 {
             let r = settings_row_rect(group, i, row_h);
             assert_eq!(r.top(), 100.0 + i as f32 * row_h);
             assert_eq!(r.bottom(), 100.0 + (i + 1) as f32 * row_h);
@@ -4946,7 +5751,7 @@ mod tests {
             assert_eq!(r.right(), 310.0);
         }
         // Rows never overlap and the last one ends exactly at the group bottom.
-        assert_eq!(settings_row_rect(group, 6, row_h).bottom(), group.bottom());
+        assert_eq!(settings_row_rect(group, 9, row_h).bottom(), group.bottom());
     }
 
     #[test]
