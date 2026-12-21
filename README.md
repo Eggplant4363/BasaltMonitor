@@ -29,6 +29,30 @@ Basalt 的 prefill / decode 吞吐悬浮小组件，跨平台版本（Windows / 
 - 随系统自启（各平台配置见下文）
 - 单实例锁，防止多开重叠
 
+## 架构
+
+单二进制、五层单向依赖（图见 [docs/architecture.drawio](docs/architecture.drawio)，两页：模块架构 / 线程与数据流）：
+
+```
+src/main.rs      引导：CLI、单实例锁、panic hook、watchdog、poller 线程、run_native
+src/app.rs       App 编排与 update 循环；HUD 显隐唯一 setter set_vis_hidden
+src/config.rs    Config 读写与迁移；ConfigWriter 写盘线程（UI 线程零文件 IO）
+src/metrics.rs   /metrics 抓取与 summarize（纯逻辑，单测覆盖）
+src/layout.rs    共享布局常量与纯度量函数（单测覆盖）
+src/theme.rs     Palette / Visuals 派生
+src/ui/{card,panel,widgets}.rs   egui 表面与控件（只画与收输入）
+src/platform/win/{tray,strip,native,single_instance,autostart}.rs   全部 Win32/unsafe 收敛处
+src/platform/unix.rs   非 Windows 编译桩
+```
+
+线程模型与不变量：
+
+- UI 线程是 Win32 消息泵唯一主人；托盘菜单与任务栏条窗口消息都在其上派发；
+- poller（1s HTTP）、strip（1s timer）、config writer、watchdog（2s 采样主循环心跳，停摆 >5s 记 warn）各自独立线程，只经 channel / `Arc<Mutex<…>>` 通信；
+- HUD 显隐只有一个 setter（Win32 `ShowWindow` + egui 命令 + 配置原子应用），杜绝状态镜像失同步；
+- strip 的 DPI scale 每 tick 实时查 `GetDpiForMonitor`（进程感知上下文启动即锁定，不可信 `GetDpiForSystem` 的运行时值）；
+- 测试门槛：`cargo test` 全绿（当前 68），release 构建零警告。
+
 ## 构建
 
 依赖 Rust 工具链（rustc 1.75+）：

@@ -1,0 +1,170 @@
+<mxfile host="drawio" modified="2026-12-21T23:15:00.000Z" agent="lead" version="26.0.0">
+  <diagram id="arch" name="模块架构">
+    <mxGraphModel dx="1400" dy="900" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="850" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="bandE" value="入口层（一次初始化，之后不再触碰业务）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="30" width="1320" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="e1" value="main.rs 引导&#10;CLI(--version/--help/--reset/--settings)&#10;单实例锁 · panic hook · log init&#10;SetProcessDpiAwareness 之后才建线程" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="70" y="60" width="380" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="e2" value="eframe::run_native&#10;（UI 线程 = Win32 消息泵主人）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="500" y="60" width="300" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="e3" value="平台能力装配&#10;tray install · strip spawn&#10;watchdog spawn · config writer spawn" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="850" y="60" width="380" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="bandUI" value="UI 层（egui/eframe，只画与收输入，不做 IO）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="170" width="1320" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="u1" value="app.rs 编排&#10;update() · 命令泵&#10;可见性唯一 setter" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="70" y="200" width="240" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="u2" value="ui/card.rs&#10;卡片表面 · 拖拽&#10;图钉 · 齿轮" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="340" y="200" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="u3" value="ui/panel.rs&#10;设置面板 9 行&#10;+ 快捷区 + 动作区" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="570" y="200" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="u4" value="ui/widgets.rs&#10;pill/slider/field&#10;paint_* 助手" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="800" y="200" width="180" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="u5" value="theme.rs&#10;Palette · Visuals&#10;系统主题探测" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="1010" y="200" width="180" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="bandD" value="领域层（纯逻辑，可单测，不碰 Win32）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="320" width="1320" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="d1" value="config.rs&#10;Config · load/save&#10;迁移 · autostart trait" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="70" y="350" width="240" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="d2" value="metrics.rs&#10;State/Summary&#10;fetch · summarize" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="340" y="350" width="220" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="d3" value="visibility.rs&#10;WindowVis 状态机&#10;唯一所有权（防镜像失同步）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="590" y="350" width="260" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="d4" value="command.rs&#10;AppCommand 枚举&#10;托盘/面板/CLI 共用入口" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="880" y="350" width="240" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="d5" value="layout.rs&#10;纯几何函数&#10;capsule/panel/row 度量" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="1150" y="350" width="180" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="bandP" value="平台层（cfg(windows) 门控；unix 编译桩；unsafe 只允许活在这里）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="470" width="1320" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="p1" value="win/tray.rs&#10;消息窗 BasaltTrayMsg&#10;菜单 · SetForegroundWindow" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="70" y="500" width="240" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="p2" value="win/strip.rs&#10;Shell_TrayWnd 子窗&#10;DirectWrite · colorkey&#10;scale=GetDpiForMonitor 实时" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="340" y="500" width="260" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="p3" value="win/native.rs&#10;圆角 region · 窗口定位&#10;DPI · 置顶" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="630" y="500" width="220" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="p4" value="win/single_instance.rs&#10;命名映射锁" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="880" y="500" width="200" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="p5" value="win/autostart.rs&#10;注册表 Run 键" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="1110" y="500" width="180" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="bandI" value="基础设施层（线程与可观测；跨层数据流见第 2 页）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="630" width="1320" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="i1" value="log.rs&#10;文件日志 · 1MiB 轮转" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="70" y="660" width="220" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="i2" value="config writer 线程&#10;mpsc · UI 线程零文件 IO" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="320" y="660" width="240" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="i3" value="watchdog 线程&#10;2s 采样主循环心跳&#10;停摆 &gt;5s 留证" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="590" y="660" width="240" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="i4" value="poller 线程&#10;HTTP 1s · catch_unwind" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="860" y="660" width="220" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="i5" value="Arc&amp;lt;Mutex&amp;lt;Summary&amp;gt;&amp;gt;&#10;唯一共享数据通道" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="1110" y="660" width="220" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="ae1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="1" source="e1" target="e2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ae2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="1" source="e2" target="e3"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ae3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="1" source="e3" target="bandUI"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ae4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="1" source="bandUI" target="bandD"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ae5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="1" source="bandD" target="bandP"><mxGeometry relative="1" as="geometry" /></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="flow" name="线程与数据流">
+    <mxGraphModel dx="1400" dy="900" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="850" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="sw1" value="UI 线程（消息泵主人）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="40" width="300" height="420" as="geometry" />
+        </mxCell>
+        <mxCell id="f1" value="egui update()&#10;画卡片/面板" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="70" y="80" width="240" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="f2" value="Win32 泵：托盘菜单&#10;strip WM_PAINT/Timer" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="70" y="170" width="240" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="f3" value="命令泵 drain&#10;→ 唯一 setter 原子应用&#10;Win32 ShowWindow + egui 命令 + 配置" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="70" y="260" width="240" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="f4" value="每帧心跳 atomic +1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="70" y="370" width="240" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="sw2" value="poller 线程" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="380" y="40" width="240" height="200" as="geometry" />
+        </mxCell>
+        <mxCell id="f5" value="HTTP fetch 1s&#10;summarize&#10;catch_unwind 隔离" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="400" y="80" width="200" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="f6" value="request_repaint" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="400" y="180" width="200" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="sw3" value="strip 线程" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="660" y="40" width="260" height="200" as="geometry" />
+        </mxCell>
+        <mxCell id="f7" value="1s timer：采样 Summary&#10;GetDpiForMonitor 实时 scale&#10;DirectWrite 绘制 + MoveWindow" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="680" y="80" width="220" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="sw4" value="托盘消息窗" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="960" y="40" width="240" height="200" as="geometry" />
+        </mxCell>
+        <mxCell id="f8" value="菜单动作 → send()&#10;Win32 先行 ShowWindow&#10;+ AppCommand + repaint" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="980" y="80" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="sw5" value="config writer 线程" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="500" width="300" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="f9" value="mpsc 收写盘请求&#10;串行写 JSON（UI 线程不碰文件）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="70" y="540" width="240" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="sw6" value="watchdog 线程" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;verticalAlign=top;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="380" y="500" width="300" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="f10" value="2s 采样心跳计数&#10;&gt;5s 停摆 → warn 留证&#10;（挂死类缺陷的可观测兜底）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="410" y="540" width="240" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="sh1" value="Arc&amp;lt;Mutex&amp;lt;Summary&amp;gt;&amp;gt;（唯一共享状态）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="700" y="300" width="260" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="sh2" value="AppCommand channel" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="980" y="300" width="200" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="fe1" style="html=1;edgeStyle=orthogonalEdgeStyle;rounded=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" edge="1" parent="1" source="f5" target="sh1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="fe2" style="html=1;edgeStyle=orthogonalEdgeStyle;rounded=1;exitX=0;exitY=0.5;entryX=0;entryY=0.5;" edge="1" parent="1" source="sh1" target="f1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="fe3" style="html=1;edgeStyle=orthogonalEdgeStyle;rounded=1;exitX=0.5;exitY=0;entryX=0.5;entryY=1;" edge="1" parent="1" source="sh1" target="f7"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="fe4" style="html=1;edgeStyle=orthogonalEdgeStyle;rounded=1;exitX=0;exitY=0.5;entryX=1;entryY=0.5;" edge="1" parent="1" source="f6" target="f1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="fe5" style="html=1;edgeStyle=orthogonalEdgeStyle;rounded=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="f8" target="sh2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="fe6" style="html=1;edgeStyle=orthogonalEdgeStyle;rounded=1;exitX=0;exitY=0.5;entryX=1;entryY=0.5;" edge="1" parent="1" source="sh2" target="f3"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="fe7" style="html=1;edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="f3" target="f9"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="fe8" style="html=1;edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="f4" target="f10"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="fe9" style="html=1;edgeStyle=orthogonalEdgeStyle;rounded=1;dashed=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" edge="1" parent="1" source="f2" target="f8"><mxGeometry relative="1" as="geometry" /></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
