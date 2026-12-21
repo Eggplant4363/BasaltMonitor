@@ -1,6 +1,6 @@
 [package]
 name = "basalt-monitor"
-version = "2.1.28"
+version = "2.1.29"
 edition = "2021"
 description = "Basalt prefill/decode throughput HUD — cross-platform (Windows/Linux/macOS)"
 license = "MIT"

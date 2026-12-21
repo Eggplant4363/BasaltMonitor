@@ -1583,7 +1583,8 @@ mod taskbar_strip {
     use windows_sys::Win32::Foundation::{HINSTANCE, POINT};
     use windows_sys::Win32::Graphics::Gdi::TEXTMETRICW;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem};
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect};
     use windows_sys::Win32::UI::Shell::{SHAppBarMessage, APPBARDATA};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -1618,6 +1619,32 @@ mod taskbar_strip {
     /// so the strip keeps Argus's proportions at any scaling.
     fn scale() -> f32 {
         unsafe { GetDpiForSystem() }.max(96) as f32 / 96.
+    }
+
+    /// Live DPI scale of the monitor holding `hwnd`, queried per tick: the
+    /// process awareness context is fixed at startup, so GetDpiForSystem can
+    /// stay stale across a live scaling change (a 150%-era start keeps 1.5
+    /// after the user switches to 200%, freezing capsule geometry at the old
+    /// scale while per-monitor widgets like Argus follow). GetDpiForMonitor
+    /// reports the monitor's current DPI regardless of awareness.
+    fn scale_for(hwnd: HWND) -> f32 {
+        let dpi = unsafe {
+            let mut wr = std::mem::zeroed::<RECT>();
+            if GetWindowRect(hwnd, &mut wr) == 0 {
+                return scale();
+            }
+            let mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+            if mon.is_null() {
+                return scale();
+            }
+            let mut eff = 0u32;
+            let mut raw = 0u32;
+            if GetDpiForMonitor(mon, 0, &mut eff, &mut raw) != 0 {
+                return scale();
+            }
+            eff as i32
+        };
+        dpi.max(96) as f32 / 96.
     }
     fn px(scale: f32, logical: f32) -> i32 {
         (logical * scale).round() as i32
@@ -1903,7 +1930,16 @@ mod taskbar_strip {
         }
 
         #[test]
-        fn capsule_fits_short_rows() {
+        #[test]
+    fn capsule_at_200_percent_matches_argus() {
+        // 96-physical row at 200% scaling: Argus capsules() gives
+        // min(px(30,2), 96-px(4,2)) = 60; a stale 1.5 scale gave 45.
+        assert_eq!(capsule_tall(96, 2.0), 60);
+        assert_eq!(capsule_tall(96, 1.5), 45);
+        assert_eq!(capsule_y(96, 2.0), 18);
+    }
+
+    fn capsule_fits_short_rows() {
             // A 20 px row at 100%: tall = min(30, 20-4) = 16, centred y = 2.
             assert_eq!(capsule_tall(20, 1.0), 16);
             assert_eq!(capsule_y(20, 1.0), 2);
@@ -3077,7 +3113,27 @@ mod taskbar_strip {
         }
         let strip_h = th;
         let hdc = GetDC(hwnd);
-        let scale = scale();
+        let scale = scale_for(hwnd);
+        // Diagnostic: report what this thread sees, throttled and on change.
+        {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+            static AT_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let key = (unsafe { GetDpiForSystem() } as u32) << 16 | (th as u32 & 0xffff);
+            let changed = LAST.swap(key, Ordering::Relaxed) != key;
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let due = AT_S.load(Ordering::Relaxed) + 30 <= now_s;
+            if due { AT_S.store(now_s, Ordering::Relaxed); }
+            if changed || due {
+                crate::log::info(&format!(
+                    "strip tick: sysdpi={} scale={} row_h={} client_h={}",
+                    unsafe { GetDpiForSystem() }, scale, th, strip_h
+                ));
+            }
+        }
         let strip_w = measure(hdc, &seg_list, scale);
         ReleaseDC(hwnd, hdc);
         // Other taskbar widgets live as children of Shell_TrayWnd, so top-level
@@ -3187,7 +3243,7 @@ mod taskbar_strip {
                 let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let stats = &*(STATE.load(Ordering::Relaxed) as *const Stats);
-                paint(hwnd, hdc, &segs(stats), scale());
+                paint(hwnd, hdc, &segs(stats), scale_for(hwnd));
                 EndPaint(hwnd, &mut ps);
                 0
             }
